@@ -89,7 +89,7 @@ def carregar_emails():
         df_emails = pd.read_excel(ARQUIVO, sheet_name=ABA_EMAILS, engine="openpyxl")
         nomes = df_emails.iloc[:, 0].fillna("").astype(str).str.strip().str.upper()
         emails = df_emails.iloc[:, 1].fillna("").astype(str).str.strip()
-        return {n: e for n, e in zip(nomes, emails) if n and e}
+        return {n: e for n, e in zip(nomes, emails) if n and "@" in e}
     except Exception:
         return {}
 
@@ -138,6 +138,33 @@ def enviar_email(colaborador, email_destino, df_contas_colab):
         return True, f"Enviado para {email_destino} ({qtd} contas)"
     except Exception as e:
         return False, f"Erro ao enviar para {email_destino}: {e}"
+
+
+def validar_e_preparar_envio(colabs_selecionados, base_df, df_orig, emails_map, so_mais_10, simulacao):
+    """
+    Filtra as contas por colaborador e bloqueia envio real quando o e-mail não está cadastrado.
+    Retorna uma lista de tuplas: (colaborador, mensagem, status).
+    """
+    resultados = []
+    for colab in colabs_selecionados:
+        mask_colab = base_df["colaborador"] == colab
+        if so_mais_10:
+            mask_colab &= base_df["dias"] > 10
+
+        df_colab = df_orig[mask_colab]
+        if df_colab.empty:
+            resultados.append((colab, "Sem contas para enviar com o filtro atual", "ignorado"))
+            continue
+
+        email_dest = emails_map.get(colab.upper())
+        if not email_dest and not simulacao:
+            resultados.append((colab, "Envio bloqueado: e-mail não cadastrado na aba 'emails'", "bloqueado"))
+            continue
+
+        destino_efetivo = email_dest or "sem_email_cadastrado@pendente.com"
+        ok, detalhe = enviar_email(colab, destino_efetivo, df_colab)
+        resultados.append((colab, detalhe, "ok" if ok else "erro"))
+    return resultados
 
 
 # --- CABEÇALHO ---
@@ -290,7 +317,7 @@ with aba_contas:
 
     if not mapa_emails:
         st.info(
-            "A aba **'emails'** ainda não foi encontrada na planilha `Pasta1.xlsm`. "
+            "A aba **'emails'** ainda não foi encontrada na planilha `Pasta1.xlsm` ou não tem e-mails válidos preenchidos. "
             "Quando você criá-la (Coluna A = Nome do Colaborador, Coluna B = E-mail), "
             "o app fará o vínculo automaticamente."
         )
@@ -307,29 +334,28 @@ with aba_contas:
             placeholder="Escolha um ou mais colaboradores",
         )
 
+    com_email_sel = sum(1 for c in colabs_envio if c.upper() in mapa_emails)
+    sem_email_sel = len(colabs_envio) - com_email_sel
+    st.caption(
+        f"E-mails carregados da aba 'emails': **{len(mapa_emails)}** | "
+        f"Selecionados com e-mail: **{com_email_sel}** | "
+        f"Sem e-mail cadastrado: **{sem_email_sel}**"
+    )
+
     if somente_mais_10:
         st.caption("Aviso: o filtro **Somente contas +10 dias** está ativo — os anexos conterão apenas contas +10 dias.")
 
     if st.button("Enviar E-mail", type="primary", disabled=(len(colabs_envio) == 0)):
-        resultados = []
-        for colab in colabs_envio:
-            mask_colab = base["colaborador"] == colab
-            if somente_mais_10:
-                mask_colab &= base["dias"] > 10
-
-            df_colab = df_original[mask_colab]
-            if df_colab.empty:
-                resultados.append((colab, "Sem contas para enviar com o filtro atual", "ignorado"))
-                continue
-
-            email_dest = mapa_emails.get(colab.upper(), "sem_email_cadastrado@pendente.com")
-            ok, detalhe = enviar_email(colab, email_dest, df_colab)
-            resultados.append((colab, detalhe, "ok" if ok else "erro"))
+        resultados = validar_e_preparar_envio(
+            colabs_envio, base, df_original, mapa_emails, somente_mais_10, MODO_SIMULACAO
+        )
 
         for colab, detalhe, status in resultados:
             if status == "ok":
                 st.success(f"**{colab}**: {detalhe}")
             elif status == "ignorado":
+                st.warning(f"**{colab}**: {detalhe}")
+            elif status == "bloqueado":
                 st.warning(f"**{colab}**: {detalhe}")
             else:
                 st.error(f"**{colab}**: {detalhe}")
