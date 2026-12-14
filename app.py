@@ -44,7 +44,8 @@ def formatar_brl(valor):
 
 @st.cache_data(ttl=600)
 def carregar_dados():
-    df = pd.read_excel(ARQUIVO, sheet_name=ABA_BASE, engine="openpyxl")
+    # skiprows=4 ignora as linhas 1 a 4, pega o cabeçalho na linha 5 e os dados a partir da linha 6
+    df = pd.read_excel(ARQUIVO, sheet_name=ABA_BASE, skiprows=4, engine="openpyxl")
 
     col_a = df.iloc[:, 0]
     col_c = df.iloc[:, 2].fillna("").astype(str)
@@ -129,12 +130,6 @@ def enviar_email(colaborador, email_destino, df_contas_colab):
     if MODO_SIMULACAO:
         return True, f"[Simulação] Pronto para enviar '{nome_arquivo}' ({qtd} contas) para {email_destino}"
 
-    # --- ENVIO REAL (ativado quando MODO_SIMULACAO = False) ---
-    # Configurar no Streamlit Cloud em Settings -> Secrets:
-    # SMTP_SERVER = "smtp.office365.com" (ou smtp.gmail.com)
-    # SMTP_PORT = 587
-    # SMTP_USER = "seu.email@empresa.com.br"
-    # SMTP_PASSWORD = "sua_senha_de_aplicativo"
     try:
         with smtplib.SMTP(st.secrets["SMTP_SERVER"], int(st.secrets["SMTP_PORT"])) as server:
             server.starttls()
