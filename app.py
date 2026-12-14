@@ -2,6 +2,7 @@ import io
 import smtplib
 from datetime import datetime
 from email.message import EmailMessage
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import plotly.express as px
@@ -12,6 +13,7 @@ st.set_page_config(page_title="Controle de Contas", layout="wide")
 ARQUIVO = "Pasta1.xlsm"
 ABA_BASE = 0          # Primeira aba da planilha
 ABA_EMAILS = "emails" # Futura aba com Coluna A = Colaborador, Coluna B = E-mail
+TZ_BR = ZoneInfo("America/Sao_Paulo")
 
 # --- CONFIGURAÇÕES FUTURAS DO E-MAIL (PREENCHER DEPOIS) ---
 EMAIL_REMETENTE = "seu.email@empresa.com.br"
@@ -42,23 +44,71 @@ def formatar_brl(valor):
     return f"R$ {valor:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
 
 
+def parse_datas_coluna_e(serie_e):
+    """
+    Converte a Coluna E para datas normalizadas, cobrindo:
+    - Datas nativas do Excel / datetime / strings (dd/mm/aaaa, aaaa-mm-dd, etc.)
+    - Números seriais do Excel (ex.: 46380)
+    - Números de dia do mês (ex.: 10, 9, 8, 7) caso a coluna tenha apenas o dia
+    Retorna uma Series de Timestamps (ou NaT quando não for data).
+    """
+    if pd.api.types.is_datetime64_any_dtype(serie_e):
+        datas = pd.to_datetime(serie_e, errors="coerce")
+        if getattr(datas.dt, "tz", None) is not None:
+            datas = datas.dt.tz_convert(TZ_BR).dt.tz_localize(None)
+        return datas.dt.normalize()
+
+    texto = serie_e.astype(str).str.strip()
+    datas = pd.to_datetime(texto, dayfirst=True, errors="coerce")
+    if getattr(datas.dt, "tz", None) is not None:
+        datas = datas.dt.tz_convert(TZ_BR).dt.tz_localize(None)
+    datas = datas.dt.normalize()
+
+    # Para o que não virou data por texto, tenta número (serial Excel ou dia do mês)
+    pendente = datas.isna() & texto.ne("") & texto.str.lower().ne("nan") & texto.str.lower().ne("nat")
+    if pendente.any():
+        nums = pd.to_numeric(texto[pendente].str.replace(",", ".", regex=False), errors="coerce")
+
+        # Serial de data do Excel (ex.: > 1000 dias desde 1899-12-30)
+        mask_serial = nums.notna() & (nums > 1000)
+        if mask_serial.any():
+            datas.loc[nums[mask_serial].index] = (
+                pd.Timestamp("1899-12-30") + pd.to_timedelta(nums[mask_serial], unit="D")
+            ).dt.normalize()
+
+        # Dia do mês (1 a 31) usando mês/ano de referência atual
+        mask_dia = nums.notna() & (nums >= 1) & (nums <= 31) & (~mask_serial)
+        if mask_dia.any():
+            agora_br = datetime.now(TZ_BR)
+            for idx, dia_val in nums[mask_dia].items():
+                try:
+                    datas.loc[idx] = pd.Timestamp(agora_br.year, agora_br.month, int(dia_val))
+                except ValueError:
+                    pass
+
+    return datas
+
+
 def obter_mask_coluna_e(serie_e, data_referencia=None):
     """
-    Filtra a Coluna E conforme o dia da semana de referência:
-    - Segunda-feira: exclui hoje e os 3 dias anteriores (dias 0, 1, 2, 3 antes de hoje),
-      mantendo apenas datas anteriores a (hoje - 3 dias).
-    - Demais dias: exclui hoje e ontem (dias 0 e 1 antes de hoje),
-      mantendo apenas datas anteriores a (hoje - 1 dia).
+    Retorna True para as linhas que DEVEM APARECER (ou seja, NÃO estão nas datas excluídas):
+    - Segunda-feira (weekday == 0): exclui 'hoje' e os '3 dias anteriores' (ex.: dia 10 exclui 10, 09, 08 e 07).
+    - Outros dias: exclui 'hoje' e 'ontem' (1 dia anterior).
     """
-    hoje = pd.Timestamp(data_referencia or datetime.now()).normalize()
-    datas_e = pd.to_datetime(serie_e, dayfirst=True, errors="coerce").dt.normalize()
+    if data_referencia is None:
+        agora_br = datetime.now(TZ_BR)
+        hoje = pd.Timestamp(agora_br.year, agora_br.month, agora_br.day)
+    else:
+        ref = pd.Timestamp(data_referencia)
+        hoje = pd.Timestamp(ref.year, ref.month, ref.day)
 
-    # Segunda-feira no Python é 0
-    dias_retroativos = 3 if hoje.weekday() == 0 else 1
-    data_limite_exclusao = hoje - pd.Timedelta(days=dias_retroativos)
+    datas_e = parse_datas_coluna_e(serie_e)
 
-    # Mantém apenas contas cuja data na Coluna E seja estritamente anterior à data limite
-    return datas_e.notna() & (datas_e < data_limite_exclusao)
+    dias_anteriores_excluidos = 3 if hoje.weekday() == 0 else 1
+    data_mais_antiga_excluida = hoje - pd.Timedelta(days=dias_anteriores_excluidos)
+
+    esta_excluida = datas_e.notna() & (datas_e >= data_mais_antiga_excluida) & (datas_e <= hoje)
+    return ~esta_excluida
 
 
 @st.cache_data(ttl=600)
@@ -75,18 +125,22 @@ def carregar_dados():
     col_i = df.iloc[:, 8].fillna("").astype(str)
     col_k = df.iloc[:, 10].fillna("Não informado").astype(str).str.strip()
 
+    agora_br = datetime.now(TZ_BR)
+    hoje = pd.Timestamp(agora_br.year, agora_br.month, agora_br.day)
+
     if pd.api.types.is_numeric_dtype(col_g):
         dias = col_g.fillna(0)
     else:
         datas = pd.to_datetime(col_g, dayfirst=True, errors="coerce")
+        if getattr(datas.dt, "tz", None) is not None:
+            datas = datas.dt.tz_convert(TZ_BR).dt.tz_localize(None)
         if datas.notna().any():
-            hoje = pd.Timestamp.today().normalize()
-            dias = (hoje - datas).dt.days.fillna(0)
+            dias = (hoje - datas.dt.normalize()).dt.days.fillna(0)
         else:
             dias = pd.to_numeric(col_g, errors="coerce").fillna(0)
 
     mask_validas = col_a.notna() & (col_a.astype(str).str.strip() != "")
-    mask_data_e = obter_mask_coluna_e(col_e)
+    mask_data_e = obter_mask_coluna_e(col_e, hoje)
     mask_final = mask_validas & mask_data_e
 
     base = pd.DataFrame({
@@ -131,13 +185,13 @@ def enviar_email(colaborador, email_destino, df_contas_colab):
     Monta o e-mail com o anexo .xlsx das contas do colaborador.
     Enquanto MODO_SIMULACAO = True, apenas valida e simula o envio.
     """
-    data_hoje = datetime.now().strftime("%d/%m/%Y")
+    data_hoje = datetime.now(TZ_BR).strftime("%d/%m/%Y")
     qtd = len(df_contas_colab)
 
     assunto = ASSUNTO_PADRAO.format(colaborador=colaborador, data=data_hoje)
     corpo = MENSAGEM_PADRAO.format(colaborador=colaborador, qtd=qtd, data=data_hoje)
     anexo_bytes = gerar_anexo_excel(df_contas_colab)
-    nome_arquivo = f"Contas_{colaborador.replace(' ', '_')}_{datetime.now().strftime('%Y%m%d')}.xlsx"
+    nome_arquivo = f"Contas_{colaborador.replace(' ', '_')}_{datetime.now(TZ_BR).strftime('%Y%m%d')}.xlsx"
 
     msg = EmailMessage()
     msg["Subject"] = assunto
@@ -192,10 +246,11 @@ def validar_e_preparar_envio(colabs_selecionados, base_df, df_orig, emails_map, 
 
 
 # --- CABEÇALHO ---
+agora_br = datetime.now(TZ_BR)
 col_titulo, col_btn = st.columns([5, 1])
 with col_titulo:
     st.title("Dashboard de Controle de Contas")
-    st.caption(f"Data de referência: {datetime.now().strftime('%d/%m/%Y')}")
+    st.caption(f"Data de referência: {agora_br.strftime('%d/%m/%Y')}")
 with col_btn:
     if st.button("Atualizar dados"):
         st.cache_data.clear()
