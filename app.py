@@ -139,10 +139,17 @@ def carregar_dados():
     mask_data_e = obter_mask_coluna_e(col_e, hoje)
     mask_final = mask_validas & mask_data_e
 
+    datas_hosp = parse_datas_coluna_e(col_e)
+    ano_mes_hosp = datas_hosp.dt.strftime("%Y-%m").fillna("Sem data")
+    dia_hosp = datas_hosp.dt.day.fillna(0).astype(int)
+
     base = pd.DataFrame({
         "conta_id": col_a.astype(str).str.strip(),
         "convenio": col_c,
         "valor": col_d,
+        "dt_ini_hosp": datas_hosp.dt.strftime("%Y-%m-%d").fillna(""),
+        "ano_mes_hosp": ano_mes_hosp,
+        "dia_hosp": dia_hosp,
         "local": col_f,
         "dias": pd.to_numeric(dias, errors="coerce").fillna(0.0),
         "status_col_i": col_i,
@@ -164,24 +171,37 @@ def carregar_emails():
 
 
 def carregar_historico_raw():
+    colunas_padrao = [
+        "snapshot_id",
+        "data_snapshot",
+        "ano_mes",
+        "dia",
+        "dt_ini_hosp",
+        "ano_mes_hosp",
+        "dia_hosp",
+        "conta_id",
+        "convenio",
+        "valor",
+        "local",
+        "dias",
+        "status_col_i",
+        "colaborador",
+    ]
     if not os.path.exists(ARQUIVO_HISTORICO):
-        return pd.DataFrame(columns=[
-            "snapshot_id",
-            "data_snapshot",
-            "ano_mes",
-            "dia",
-            "conta_id",
-            "convenio",
-            "valor",
-            "local",
-            "dias",
-            "status_col_i",
-            "colaborador",
-        ])
-    df_h = pd.read_csv(ARQUIVO_HISTORICO, dtype={"conta_id": str, "ano_mes": str})
+        return pd.DataFrame(columns=colunas_padrao)
+
+    df_h = pd.read_csv(
+        ARQUIVO_HISTORICO,
+        dtype={"conta_id": str, "ano_mes": str, "ano_mes_hosp": str, "dt_ini_hosp": str},
+    )
+    for col in colunas_padrao:
+        if col not in df_h.columns:
+            df_h[col] = ""
+
     df_h["valor"] = pd.to_numeric(df_h["valor"], errors="coerce").fillna(0.0)
     df_h["dias"] = pd.to_numeric(df_h["dias"], errors="coerce").fillna(0.0)
     df_h["dia"] = pd.to_numeric(df_h["dia"], errors="coerce").fillna(0).astype(int)
+    df_h["dia_hosp"] = pd.to_numeric(df_h["dia_hosp"], errors="coerce").fillna(0).astype(int)
     return df_h
 
 
@@ -210,6 +230,9 @@ def registrar_snapshot_historico(base_df, momento=None, forcar=False):
         "data_snapshot": snapshot_id,
         "ano_mes": ano_mes,
         "dia": dia_num,
+        "dt_ini_hosp": base_df["dt_ini_hosp"].astype(str),
+        "ano_mes_hosp": base_df["ano_mes_hosp"].astype(str),
+        "dia_hosp": pd.to_numeric(base_df["dia_hosp"], errors="coerce").fillna(0).astype(int),
         "conta_id": base_df["conta_id"].astype(str).str.strip(),
         "convenio": base_df["convenio"].astype(str),
         "valor": pd.to_numeric(base_df["valor"], errors="coerce").fillna(0.0),
@@ -233,14 +256,13 @@ def processar_historico_e_finalizacoes(df_hist):
     """
     if df_hist.empty:
         aberta = df_hist.copy()
-        fechada = pd.DataFrame(columns=["ano_mes", "colaborador", "qtd_contas", "media_dias_finalizadas", "qtd_finalizadas"])
-        finalizadas = pd.DataFrame(columns=["conta_id", "colaborador", "local", "ano_mes_finalizacao", "data_finalizacao", "dias_no_setor", "valor"])
+        fechada = pd.DataFrame(columns=["ano_mes_hosp", "colaborador", "qtd_contas", "media_dias_finalizadas", "qtd_finalizadas"])
+        finalizadas = pd.DataFrame(columns=["conta_id", "colaborador", "local", "ano_mes_hosp", "dt_ini_hosp", "data_finalizacao", "dias_no_setor", "valor"])
         return aberta, fechada, finalizadas
 
     df_ord = df_hist.sort_values(["snapshot_id", "conta_id"]).reset_index(drop=True)
     aberta = df_ord.copy()
 
-    # Contas repetidas são substituídas mantendo sempre a mais recente na sequência
     ultimas_por_conta = aberta.drop_duplicates(subset=["conta_id"], keep="last").copy()
 
     snapshots = sorted(aberta["snapshot_id"].unique().tolist())
@@ -261,7 +283,8 @@ def processar_historico_e_finalizacoes(df_hist):
                 "conta_id": row["conta_id"],
                 "colaborador": row["colaborador"],
                 "local": row["local"],
-                "ano_mes_finalizacao": str(row["ano_mes"]),
+                "ano_mes_hosp": str(row["ano_mes_hosp"]),
+                "dt_ini_hosp": str(row["dt_ini_hosp"]),
                 "data_finalizacao": snap_atual,
                 "dias_no_setor": float(row["dias"]),
                 "valor": float(row["valor"]),
@@ -269,29 +292,27 @@ def processar_historico_e_finalizacoes(df_hist):
 
     finalizadas = pd.DataFrame(registros_finalizados)
 
-    # Visão fechada: nome do colaborador, soma das qtds de contas (base atualizada por conta), por mês
     agg_contas = (
-        ultimas_por_conta.groupby(["ano_mes", "colaborador"], as_index=False)
+        ultimas_por_conta.groupby(["ano_mes_hosp", "colaborador"], as_index=False)
         .agg(qtd_contas=("conta_id", "count"))
     )
 
     if not finalizadas.empty:
         agg_dias = (
-            finalizadas.groupby(["ano_mes_finalizacao", "colaborador"], as_index=False)
+            finalizadas.groupby(["ano_mes_hosp", "colaborador"], as_index=False)
             .agg(
                 media_dias_finalizadas=("dias_no_setor", "mean"),
                 qtd_finalizadas=("conta_id", "count"),
             )
-            .rename(columns={"ano_mes_finalizacao": "ano_mes"})
         )
-        fechada = pd.merge(agg_contas, agg_dias, on=["ano_mes", "colaborador"], how="left")
+        fechada = pd.merge(agg_contas, agg_dias, on=["ano_mes_hosp", "colaborador"], how="left")
     else:
         fechada = agg_contas.copy()
         fechada["media_dias_finalizadas"] = pd.NA
         fechada["qtd_finalizadas"] = 0
 
     fechada["qtd_finalizadas"] = fechada["qtd_finalizadas"].fillna(0).astype(int)
-    fechada = fechada.sort_values(["ano_mes", "qtd_contas"], ascending=[False, False]).reset_index(drop=True)
+    fechada = fechada.sort_values(["ano_mes_hosp", "qtd_contas"], ascending=[False, False]).reset_index(drop=True)
 
     return aberta, fechada, finalizadas
 
@@ -619,16 +640,21 @@ with aba_historico:
             "Clique em **Salvar snapshot agora (teste/manual)** para gerar o primeiro ponto de partida ou aguarde a captura das 23h."
         )
     else:
-        meses_disp = sorted(aberta_hist["ano_mes"].dropna().unique().tolist(), reverse=True)
-        dias_disp = sorted(aberta_hist["dia"].dropna().unique().tolist())
+        meses_disp = sorted(
+            [m for m in aberta_hist["ano_mes_hosp"].dropna().unique().tolist() if m and m != "Sem data"],
+            reverse=True,
+        )
+        dias_disp = sorted(
+            [d for d in aberta_hist["dia_hosp"].dropna().unique().tolist() if int(d) > 0]
+        )
         setores_disp = sorted(aberta_hist["local"].dropna().unique().tolist())
         colabs_hist_disp = sorted(aberta_hist["colaborador"].dropna().unique().tolist())
 
         fh1, fh2, fh3, fh4 = st.columns(4)
         with fh1:
-            mes_sel = st.multiselect("Mês", options=meses_disp, placeholder="Todos os meses", key="hist_mes")
+            mes_sel = st.multiselect("Mês (Dt Ini(Hosp))", options=meses_disp, placeholder="Todos os meses", key="hist_mes")
         with fh2:
-            dia_sel = st.multiselect("Dia", options=dias_disp, placeholder="Todos os dias", key="hist_dia")
+            dia_sel = st.multiselect("Dia (Dt Ini(Hosp))", options=dias_disp, placeholder="Todos os dias", key="hist_dia")
         with fh3:
             setor_sel = st.multiselect("Setor", options=setores_disp, placeholder="Todos os setores", key="hist_setor")
         with fh4:
@@ -636,9 +662,9 @@ with aba_historico:
 
         mask_aberta = pd.Series(True, index=aberta_hist.index)
         if mes_sel:
-            mask_aberta &= aberta_hist["ano_mes"].isin(mes_sel)
+            mask_aberta &= aberta_hist["ano_mes_hosp"].isin(mes_sel)
         if dia_sel:
-            mask_aberta &= aberta_hist["dia"].isin(dia_sel)
+            mask_aberta &= aberta_hist["dia_hosp"].isin(dia_sel)
         if setor_sel:
             mask_aberta &= aberta_hist["local"].isin(setor_sel)
         if colab_hist_sel:
@@ -649,7 +675,7 @@ with aba_historico:
         mask_fin = pd.Series(True, index=finalizadas_hist.index) if not finalizadas_hist.empty else pd.Series(dtype=bool)
         if not finalizadas_hist.empty:
             if mes_sel:
-                mask_fin &= finalizadas_hist["ano_mes_finalizacao"].isin(mes_sel)
+                mask_fin &= finalizadas_hist["ano_mes_hosp"].isin(mes_sel)
             if setor_sel:
                 mask_fin &= finalizadas_hist["local"].isin(setor_sel)
             if colab_hist_sel:
@@ -724,19 +750,19 @@ with aba_historico:
         st.subheader("Visão Fechada — Contas e Média de Dias por Mês e Colaborador")
         fechada_filtrada = fechada_hist.copy()
         if mes_sel:
-            fechada_filtrada = fechada_filtrada[fechada_filtrada["ano_mes"].isin(mes_sel)]
+            fechada_filtrada = fechada_filtrada[fechada_filtrada["ano_mes_hosp"].isin(mes_sel)]
         if colab_hist_sel:
             fechada_filtrada = fechada_filtrada[fechada_filtrada["colaborador"].isin(colab_hist_sel)]
 
         if fechada_filtrada.empty:
             st.info("Nenhum dado na visão fechada para os filtros selecionados.")
         else:
-            fechada_exibir = fechada_filtrada[["ano_mes", "colaborador", "qtd_contas", "media_dias_finalizadas", "qtd_finalizadas"]].copy()
+            fechada_exibir = fechada_filtrada[["ano_mes_hosp", "colaborador", "qtd_contas", "media_dias_finalizadas", "qtd_finalizadas"]].copy()
             fechada_exibir["media_dias_finalizadas"] = fechada_exibir["media_dias_finalizadas"].apply(
                 lambda x: f"{x:.1f} dias" if pd.notna(x) else "—"
             )
             fechada_exibir.columns = [
-                "Mês (AAAA-MM)",
+                "Mês Dt Ini(Hosp) (AAAA-MM)",
                 "Colaborador",
                 "Soma Qtd. de Contas",
                 "Média de Dias (Finalizadas)",
