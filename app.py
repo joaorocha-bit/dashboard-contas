@@ -486,10 +486,13 @@ with aba_dashboard:
     qtd_devolu = int(mask_devolu.sum())
     valor_devolu = base_dash.loc[mask_devolu, "valor"].sum()
 
-    m1, m2, m3 = st.columns(3)
+    media_dias_setor = base_dash["dias"].mean() if not base_dash.empty else None
+
+    m1, m2, m3, m4 = st.columns(4)
     m1.metric("Contas Total (Qtd)", f"{qtd_total:,}".replace(",", "."), f"Valor: {formatar_brl(valor_total)}")
     m2.metric("Contas +10 Dias (Qtd)", f"{qtd_mais_10:,}".replace(",", "."), f"Valor: {formatar_brl(valor_mais_10)}", delta_color="inverse")
     m3.metric("Total Devoluções (Qtd)", f"{qtd_devolu:,}".replace(",", "."), f"Valor: {formatar_brl(valor_devolu)}", delta_color="inverse")
+    m4.metric("Média de Dias no Setor", f"{media_dias_setor:.1f} dias" if media_dias_setor is not None else "—")
 
     st.divider()
 
