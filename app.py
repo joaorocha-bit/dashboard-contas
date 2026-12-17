@@ -228,6 +228,7 @@ def registrar_snapshot_historico(base_df, momento=None, forcar=False):
     """
     Salva um snapshot diário (idealmente por volta das 23h) com os dados atuais do app.
     Evita duplicar snapshot do mesmo dia a menos que forcar=True.
+    Mantém cada conta_id única na visão aberta substituindo pela mais recente.
     """
     agora = momento or datetime.now(TZ_BR)
     data_str = agora.strftime("%Y-%m-%d")
@@ -261,32 +262,52 @@ def registrar_snapshot_historico(base_df, momento=None, forcar=False):
         "colaborador": base_df["colaborador"].astype(str).str.strip(),
     })
 
-    combinado = pd.concat([hist_atual, novo_bloco], ignore_index=True)
+    combinado = (
+        pd.concat([hist_atual, novo_bloco], ignore_index=True)
+        .sort_values(["snapshot_id", "dias"])
+        .drop_duplicates(subset=["conta_id"], keep="last")
+        .sort_values(["snapshot_id", "conta_id"])
+        .reset_index(drop=True)
+    )
     combinado.to_csv(ARQUIVO_HISTORICO, index=False)
-    return True, f"Snapshot salvo ({len(novo_bloco)} contas) em {snapshot_id}."
+    return True, f"Snapshot salvo ({len(combinado)} contas únicas) em {snapshot_id}."
 
 
 def processar_historico_e_finalizacoes(df_hist):
     """
-    - Ordena sequencialmente por snapshot_id.
-    - Mantém visão aberta sequencial e visão deduplicada por conta_id (mais atualizada).
-    - Calcula a média de dias considerando todas as contas (não apenas as finalizadas),
-      além de manter o registro de contas que sumiram entre snapshots.
+    - Mantém visão aberta sequencial sem duplicar conta_id (sempre o registro mais recente).
+    - Calcula a média de dias de todas as contas e também a média de dias das contas fechadas.
     """
     if df_hist.empty:
         aberta = df_hist.copy()
-        fechada = pd.DataFrame(columns=["ano_mes_hosp", "colaborador", "qtd_contas", "media_dias", "qtd_finalizadas"])
-        finalizadas = pd.DataFrame(columns=["conta_id", "colaborador", "local", "ano_mes_hosp", "dt_ini_hosp", "data_finalizacao", "dias_no_setor", "valor"])
+        fechada = pd.DataFrame(columns=[
+            "ano_mes_hosp",
+            "colaborador",
+            "qtd_contas",
+            "media_dias",
+            "media_dias_fechadas",
+            "qtd_finalizadas",
+        ])
+        finalizadas = pd.DataFrame(columns=[
+            "conta_id",
+            "colaborador",
+            "local",
+            "ano_mes_hosp",
+            "dt_ini_hosp",
+            "data_finalizacao",
+            "dias_no_setor",
+            "valor",
+        ])
         return aberta, fechada, finalizadas
 
-    df_ord = df_hist.sort_values(["snapshot_id", "conta_id"]).reset_index(drop=True)
-    aberta = df_ord.copy()
-
-    ultimas_por_conta = (
-        aberta.sort_values(["dias", "snapshot_id"])
+    aberta = (
+        df_hist.sort_values(["snapshot_id", "dias"])
         .drop_duplicates(subset=["conta_id"], keep="last")
-        .copy()
+        .sort_values(["snapshot_id", "conta_id"])
+        .reset_index(drop=True)
     )
+
+    ultimas_por_conta = aberta.copy()
 
     snapshots = sorted(aberta["snapshot_id"].unique().tolist())
     registros_finalizados = []
@@ -315,7 +336,6 @@ def processar_historico_e_finalizacoes(df_hist):
 
     finalizadas = pd.DataFrame(registros_finalizados)
 
-    # Média de dias considerando todas as contas atualizadas por mês e colaborador
     agg_contas = (
         ultimas_por_conta.groupby(["ano_mes_hosp", "colaborador"], as_index=False)
         .agg(
@@ -327,11 +347,15 @@ def processar_historico_e_finalizacoes(df_hist):
     if not finalizadas.empty:
         agg_fin = (
             finalizadas.groupby(["ano_mes_hosp", "colaborador"], as_index=False)
-            .agg(qtd_finalizadas=("conta_id", "count"))
+            .agg(
+                media_dias_fechadas=("dias_no_setor", "mean"),
+                qtd_finalizadas=("conta_id", "count"),
+            )
         )
         fechada = pd.merge(agg_contas, agg_fin, on=["ano_mes_hosp", "colaborador"], how="left")
     else:
         fechada = agg_contas.copy()
+        fechada["media_dias_fechadas"] = pd.NA
         fechada["qtd_finalizadas"] = 0
 
     fechada["qtd_finalizadas"] = fechada["qtd_finalizadas"].fillna(0).astype(int)
@@ -774,8 +798,18 @@ with aba_historico:
         if fechada_filtrada.empty:
             st.info("Nenhum dado na visão fechada para os filtros selecionados.")
         else:
-            fechada_exibir = fechada_filtrada[["ano_mes_hosp", "colaborador", "qtd_contas", "media_dias", "qtd_finalizadas"]].copy()
+            fechada_exibir = fechada_filtrada[[
+                "ano_mes_hosp",
+                "colaborador",
+                "qtd_contas",
+                "media_dias",
+                "media_dias_fechadas",
+                "qtd_finalizadas",
+            ]].copy()
             fechada_exibir["media_dias"] = fechada_exibir["media_dias"].apply(
+                lambda x: f"{x:.1f} dias" if pd.notna(x) else "—"
+            )
+            fechada_exibir["media_dias_fechadas"] = fechada_exibir["media_dias_fechadas"].apply(
                 lambda x: f"{x:.1f} dias" if pd.notna(x) else "—"
             )
             fechada_exibir.columns = [
@@ -783,7 +817,8 @@ with aba_historico:
                 "Colaborador",
                 "Soma Qtd. de Contas",
                 "Média de Dias",
-                "Contas Finalizadas",
+                "Média de Dias (Contas Fechadas)",
+                "Contas Fechadas",
             ]
             st.dataframe(fechada_exibir, use_container_width=True, hide_index=True)
 
