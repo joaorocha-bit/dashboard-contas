@@ -1,5 +1,4 @@
 import io
-import os
 import smtplib
 from datetime import datetime
 from email.message import EmailMessage
@@ -14,7 +13,6 @@ st.set_page_config(page_title="Controle de Contas", layout="wide")
 ARQUIVO = "Pasta1.xlsm"
 ABA_BASE = 0          # Primeira aba da planilha
 ABA_EMAILS = "emails" # Aba com Coluna A = Colaborador, Coluna B = E-mail
-ARQUIVO_HISTORICO = "historico_contas.csv"
 TZ_BR = ZoneInfo("America/Sao_Paulo")
 
 # --- CONFIGURAÇÕES FUTURAS DO E-MAIL (PREENCHER DEPOIS) ---
@@ -63,7 +61,6 @@ def parse_datas_coluna_e(serie_e):
         return datas.dt.normalize()
 
     texto = serie_e.astype(str).str.strip()
-    # Isola a parte da data caso venha com espaço e hora (ex.: "15/12/2026 08:30:00")
     texto_data = texto.str.extract(r"^([^\s]+)", expand=False).fillna(texto)
 
     datas = pd.to_datetime(texto_data, dayfirst=True, errors="coerce")
@@ -71,7 +68,6 @@ def parse_datas_coluna_e(serie_e):
         datas = datas.dt.tz_convert(TZ_BR).dt.tz_localize(None)
     datas = datas.dt.normalize()
 
-    # Segunda tentativa com texto completo caso o formato exija
     ainda_na = datas.isna()
     if ainda_na.any():
         datas_full = pd.to_datetime(texto[ainda_na], dayfirst=True, errors="coerce")
@@ -201,13 +197,10 @@ def carregar_historico_raw():
         "status_col_i",
         "colaborador",
     ]
-    if not os.path.exists(ARQUIVO_HISTORICO):
-        return pd.DataFrame(columns=colunas_padrao)
+    if "historico_mem" not in st.session_state:
+        st.session_state["historico_mem"] = pd.DataFrame(columns=colunas_padrao)
 
-    df_h = pd.read_csv(
-        ARQUIVO_HISTORICO,
-        dtype={"conta_id": str, "ano_mes": str, "ano_mes_hosp": str, "dt_ini_hosp": str},
-    )
+    df_h = st.session_state["historico_mem"].copy()
     for col in colunas_padrao:
         if col not in df_h.columns:
             df_h[col] = ""
@@ -240,7 +233,7 @@ def registrar_snapshot_historico(base_df, momento=None, forcar=False):
     hist_atual = carregar_historico_raw()
     if not forcar and not hist_atual.empty:
         ja_existe_hoje = hist_atual["data_snapshot"].astype(str).str.startswith(data_str).any()
-        if já_existe_hoje:
+        if ja_existe_hoje:
             return False, f"Snapshot de {agora.strftime('%d/%m/%Y')} já registrado."
 
     if base_df.empty:
@@ -263,9 +256,14 @@ def registrar_snapshot_historico(base_df, momento=None, forcar=False):
         "colaborador": base_df["colaborador"].astype(str).str.strip(),
     })
 
-    combinado = pd.concat([hist_atual, novo_bloco], ignore_index=True)
-    combinado.to_csv(ARQUIVO_HISTORICO, index=False)
-    return True, f"Snapshot salvo ({len(novo_bloco)} contas) em {snapshot_id}."
+    combinado = (
+        pd.concat([hist_atual, novo_bloco], ignore_index=True)
+        .sort_values(["conta_id", "dias", "snapshot_id"])
+        .drop_duplicates(subset=["conta_id"], keep="last")
+        .reset_index(drop=True)
+    )
+    st.session_state["historico_mem"] = combinado
+    return True, f"Snapshot atualizado ({len(combinado)} contas únicas pelo dia no setor)."
 
 
 def processar_historico_e_finalizacoes(df_hist):
@@ -284,7 +282,11 @@ def processar_historico_e_finalizacoes(df_hist):
     df_ord = df_hist.sort_values(["snapshot_id", "conta_id"]).reset_index(drop=True)
     aberta = df_ord.copy()
 
-    ultimas_por_conta = aberta.drop_duplicates(subset=["conta_id"], keep="last").copy()
+    ultimas_por_conta = (
+        aberta.sort_values(["dias", "snapshot_id"])
+        .drop_duplicates(subset=["conta_id"], keep="last")
+        .copy()
+    )
 
     snapshots = sorted(aberta["snapshot_id"].unique().tolist())
     registros_finalizados = []
