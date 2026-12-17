@@ -48,11 +48,14 @@ def formatar_brl(valor):
 
 def parse_datas_coluna_e(serie_e):
     """
-    Converte a Coluna E para datas normalizadas cobrindo:
-    - Datas nativas do Excel / datetime / strings (dd/mm/aaaa, aaaa-mm-dd, etc.)
+    Converte a Coluna E (Dt Ini(Hosp)) para datas normalizadas cobrindo:
+    - Datas nativas do Excel / datetime / strings com ou sem hora (dd/mm/aaaa, aaaa-mm-dd, etc.)
     - Números seriais do Excel
     - Números de dia do mês (1 a 31)
     """
+    if serie_e is None or len(serie_e) == 0:
+        return pd.Series(dtype="datetime64[ns]")
+
     if pd.api.types.is_datetime64_any_dtype(serie_e):
         datas = pd.to_datetime(serie_e, errors="coerce")
         if getattr(datas.dt, "tz", None) is not None:
@@ -60,14 +63,25 @@ def parse_datas_coluna_e(serie_e):
         return datas.dt.normalize()
 
     texto = serie_e.astype(str).str.strip()
-    datas = pd.to_datetime(texto, dayfirst=True, errors="coerce")
+    # Isola a parte da data caso venha com espaço e hora (ex.: "15/12/2026 08:30:00")
+    texto_data = texto.str.extract(r"^([^\s]+)", expand=False).fillna(texto)
+
+    datas = pd.to_datetime(texto_data, dayfirst=True, errors="coerce")
     if getattr(datas.dt, "tz", None) is not None:
         datas = datas.dt.tz_convert(TZ_BR).dt.tz_localize(None)
     datas = datas.dt.normalize()
 
-    pendente = datas.isna() & texto.ne("") & texto.str.lower().ne("nan") & texto.str.lower().ne("nat")
+    # Segunda tentativa com texto completo caso o formato exija
+    ainda_na = datas.isna()
+    if ainda_na.any():
+        datas_full = pd.to_datetime(texto[ainda_na], dayfirst=True, errors="coerce")
+        if getattr(datas_full.dt, "tz", None) is not None:
+            datas_full = datas_full.dt.tz_convert(TZ_BR).dt.tz_localize(None)
+        datas.loc[ainda_na] = datas_full.dt.normalize()
+
+    pendente = datas.isna() & texto.ne("") & (~texto.str.lower().isin(["nan", "nat", "none", "null", "-"]))
     if pendente.any():
-        nums = pd.to_numeric(texto[pendente].str.replace(",", ".", regex=False), errors="coerce")
+        nums = pd.to_numeric(texto_data[pendente].str.replace(",", ".", regex=False), errors="coerce")
 
         mask_serial = nums.notna() & (nums > 1000)
         if mask_serial.any():
@@ -140,7 +154,7 @@ def carregar_dados():
     mask_final = mask_validas & mask_data_e
 
     datas_hosp = parse_datas_coluna_e(col_e)
-    ano_mes_hosp = datas_hosp.dt.strftime("%Y-%m").fillna("Sem data")
+    ano_mes_hosp = datas_hosp.dt.strftime("%Y-%m").fillna("")
     dia_hosp = datas_hosp.dt.day.fillna(0).astype(int)
 
     base = pd.DataFrame({
@@ -198,13 +212,12 @@ def carregar_historico_raw():
         if col not in df_h.columns:
             df_h[col] = ""
 
-    # Se o histórico já tiver dt_ini_hosp nas linhas, garante mês e dia vindos dessa coluna
-    if "dt_ini_hosp" in df_h.columns:
-        datas_h = parse_datas_coluna_e(df_h["dt_ini_hosp"])
-        mask_dt_h = datas_h.notna()
-        if mask_dt_h.any():
-            df_h.loc[mask_dt_h, "ano_mes_hosp"] = datas_h[mask_dt_h].dt.strftime("%Y-%m")
-            df_h.loc[mask_dt_h, "dia_hosp"] = datas_h[mask_dt_h].dt.day.astype(int)
+    datas_h = parse_datas_coluna_e(df_h["dt_ini_hosp"])
+    mask_dt_h = datas_h.notna()
+    if mask_dt_h.any():
+        df_h.loc[mask_dt_h, "dt_ini_hosp"] = datas_h[mask_dt_h].dt.strftime("%Y-%m-%d")
+        df_h.loc[mask_dt_h, "ano_mes_hosp"] = datas_h[mask_dt_h].dt.strftime("%Y-%m")
+        df_h.loc[mask_dt_h, "dia_hosp"] = datas_h[mask_dt_h].dt.day.astype(int)
 
     df_h["valor"] = pd.to_numeric(df_h["valor"], errors="coerce").fillna(0.0)
     df_h["dias"] = pd.to_numeric(df_h["dias"], errors="coerce").fillna(0.0)
@@ -227,7 +240,7 @@ def registrar_snapshot_historico(base_df, momento=None, forcar=False):
     hist_atual = carregar_historico_raw()
     if not forcar and not hist_atual.empty:
         ja_existe_hoje = hist_atual["data_snapshot"].astype(str).str.startswith(data_str).any()
-        if ja_existe_hoje:
+        if já_existe_hoje:
             return False, f"Snapshot de {agora.strftime('%d/%m/%Y')} já registrado."
 
     if base_df.empty:
@@ -649,11 +662,11 @@ with aba_historico:
         )
     else:
         meses_disp = sorted(
-            [m for m in aberta_hist["ano_mes_hosp"].dropna().unique().tolist() if m and m != "Sem data"],
+            [m for m in aberta_hist["ano_mes_hosp"].dropna().unique().tolist() if str(m).strip()],
             reverse=True,
         )
         dias_disp = sorted(
-            [d for d in aberta_hist["dia_hosp"].dropna().unique().tolist() if int(d) > 0]
+            [int(d) for d in aberta_hist["dia_hosp"].dropna().unique().tolist() if int(d) > 0]
         )
         setores_disp = sorted(aberta_hist["local"].dropna().unique().tolist())
         colabs_hist_disp = sorted(aberta_hist["colaborador"].dropna().unique().tolist())
