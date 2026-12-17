@@ -198,6 +198,14 @@ def carregar_historico_raw():
         if col not in df_h.columns:
             df_h[col] = ""
 
+    # Se o histórico já tiver dt_ini_hosp nas linhas, garante mês e dia vindos dessa coluna
+    if "dt_ini_hosp" in df_h.columns:
+        datas_h = parse_datas_coluna_e(df_h["dt_ini_hosp"])
+        mask_dt_h = datas_h.notna()
+        if mask_dt_h.any():
+            df_h.loc[mask_dt_h, "ano_mes_hosp"] = datas_h[mask_dt_h].dt.strftime("%Y-%m")
+            df_h.loc[mask_dt_h, "dia_hosp"] = datas_h[mask_dt_h].dt.day.astype(int)
+
     df_h["valor"] = pd.to_numeric(df_h["valor"], errors="coerce").fillna(0.0)
     df_h["dias"] = pd.to_numeric(df_h["dias"], errors="coerce").fillna(0.0)
     df_h["dia"] = pd.to_numeric(df_h["dia"], errors="coerce").fillna(0).astype(int)
@@ -218,8 +226,8 @@ def registrar_snapshot_historico(base_df, momento=None, forcar=False):
 
     hist_atual = carregar_historico_raw()
     if not forcar and not hist_atual.empty:
-        já_existe_hoje = hist_atual["data_snapshot"].astype(str).str.startswith(data_str).any()
-        if já_existe_hoje:
+        ja_existe_hoje = hist_atual["data_snapshot"].astype(str).str.startswith(data_str).any()
+        if ja_existe_hoje:
             return False, f"Snapshot de {agora.strftime('%d/%m/%Y')} já registrado."
 
     if base_df.empty:
@@ -652,9 +660,9 @@ with aba_historico:
 
         fh1, fh2, fh3, fh4 = st.columns(4)
         with fh1:
-            mes_sel = st.multiselect("Mês (Dt Ini(Hosp))", options=meses_disp, placeholder="Todos os meses", key="hist_mes")
+            mes_sel = st.multiselect("Mês", options=meses_disp, placeholder="Todos os meses", key="hist_mes")
         with fh2:
-            dia_sel = st.multiselect("Dia (Dt Ini(Hosp))", options=dias_disp, placeholder="Todos os dias", key="hist_dia")
+            dia_sel = st.multiselect("Data", options=dias_disp, placeholder="Todas as datas", key="hist_dia")
         with fh3:
             setor_sel = st.multiselect("Setor", options=setores_disp, placeholder="Todos os setores", key="hist_setor")
         with fh4:
@@ -762,7 +770,7 @@ with aba_historico:
                 lambda x: f"{x:.1f} dias" if pd.notna(x) else "—"
             )
             fechada_exibir.columns = [
-                "Mês Dt Ini(Hosp) (AAAA-MM)",
+                "Mês (AAAA-MM)",
                 "Colaborador",
                 "Soma Qtd. de Contas",
                 "Média de Dias (Finalizadas)",
