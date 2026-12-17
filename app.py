@@ -1,4 +1,5 @@
 import io
+import os
 import smtplib
 from datetime import datetime
 from email.message import EmailMessage
@@ -12,7 +13,8 @@ st.set_page_config(page_title="Controle de Contas", layout="wide")
 
 ARQUIVO = "Pasta1.xlsm"
 ABA_BASE = 0          # Primeira aba da planilha
-ABA_EMAILS = "emails" # Futura aba com Coluna A = Colaborador, Coluna B = E-mail
+ABA_EMAILS = "emails" # Aba com Coluna A = Colaborador, Coluna B = E-mail
+ARQUIVO_HISTORICO = "historico_contas.csv"
 TZ_BR = ZoneInfo("America/Sao_Paulo")
 
 # --- CONFIGURAÇÕES FUTURAS DO E-MAIL (PREENCHER DEPOIS) ---
@@ -46,11 +48,10 @@ def formatar_brl(valor):
 
 def parse_datas_coluna_e(serie_e):
     """
-    Converte a Coluna E para datas normalizadas, cobrindo:
+    Converte a Coluna E para datas normalizadas cobrindo:
     - Datas nativas do Excel / datetime / strings (dd/mm/aaaa, aaaa-mm-dd, etc.)
-    - Números seriais do Excel (ex.: 46380)
-    - Números de dia do mês (ex.: 10, 9, 8, 7) caso a coluna tenha apenas o dia
-    Retorna uma Series de Timestamps (ou NaT quando não for data).
+    - Números seriais do Excel
+    - Números de dia do mês (1 a 31)
     """
     if pd.api.types.is_datetime64_any_dtype(serie_e):
         datas = pd.to_datetime(serie_e, errors="coerce")
@@ -64,19 +65,16 @@ def parse_datas_coluna_e(serie_e):
         datas = datas.dt.tz_convert(TZ_BR).dt.tz_localize(None)
     datas = datas.dt.normalize()
 
-    # Para o que não virou data por texto, tenta número (serial Excel ou dia do mês)
     pendente = datas.isna() & texto.ne("") & texto.str.lower().ne("nan") & texto.str.lower().ne("nat")
     if pendente.any():
         nums = pd.to_numeric(texto[pendente].str.replace(",", ".", regex=False), errors="coerce")
 
-        # Serial de data do Excel (ex.: > 1000 dias desde 1899-12-30)
         mask_serial = nums.notna() & (nums > 1000)
         if mask_serial.any():
             datas.loc[nums[mask_serial].index] = (
                 pd.Timestamp("1899-12-30") + pd.to_timedelta(nums[mask_serial], unit="D")
             ).dt.normalize()
 
-        # Dia do mês (1 a 31) usando mês/ano de referência atual
         mask_dia = nums.notna() & (nums >= 1) & (nums <= 31) & (~mask_serial)
         if mask_dia.any():
             agora_br = datetime.now(TZ_BR)
@@ -91,7 +89,6 @@ def parse_datas_coluna_e(serie_e):
 
 def obter_mask_coluna_e(serie_e, data_referencia=None):
     """
-    Retorna True para as linhas que DEVEM APARECER (ou seja, NÃO estão nas datas excluídas):
     - Segunda-feira (weekday == 0): exclui 'hoje' e os '3 dias anteriores' (ex.: dia 10 exclui 10, 09, 08 e 07).
     - Outros dias: exclui 'hoje' e 'ontem' (1 dia anterior).
     """
@@ -113,7 +110,6 @@ def obter_mask_coluna_e(serie_e, data_referencia=None):
 
 @st.cache_data(ttl=600)
 def carregar_dados():
-    # skiprows=4 ignora as linhas 1 a 4, pega o cabeçalho na linha 5 e os dados a partir da linha 6
     df = pd.read_excel(ARQUIVO, sheet_name=ABA_BASE, skiprows=4, engine="openpyxl")
 
     col_a = df.iloc[:, 0]
@@ -144,11 +140,11 @@ def carregar_dados():
     mask_final = mask_validas & mask_data_e
 
     base = pd.DataFrame({
-        "conta_id": col_a,
+        "conta_id": col_a.astype(str).str.strip(),
         "convenio": col_c,
         "valor": col_d,
         "local": col_f,
-        "dias": dias,
+        "dias": pd.to_numeric(dias, errors="coerce").fillna(0.0),
         "status_col_i": col_i,
         "colaborador": col_k,
     })
@@ -158,11 +154,6 @@ def carregar_dados():
 
 @st.cache_data(ttl=600)
 def carregar_emails():
-    """
-    Lê a aba 'emails' da planilha (Coluna A: Nome do Colaborador | Coluna B: E-mail).
-    Retorna um dicionário {NOME_EM_MAIUSCULO: email}.
-    Se a aba ainda não existir, retorna vazio sem quebrar o app.
-    """
     try:
         df_emails = pd.read_excel(ARQUIVO, sheet_name=ABA_EMAILS, engine="openpyxl")
         nomes = df_emails.iloc[:, 0].fillna("").astype(str).str.strip().str.upper()
@@ -172,8 +163,140 @@ def carregar_emails():
         return {}
 
 
+def carregar_historico_raw():
+    if not os.path.exists(ARQUIVO_HISTORICO):
+        return pd.DataFrame(columns=[
+            "snapshot_id",
+            "data_snapshot",
+            "ano_mes",
+            "dia",
+            "conta_id",
+            "convenio",
+            "valor",
+            "local",
+            "dias",
+            "status_col_i",
+            "colaborador",
+        ])
+    df_h = pd.read_csv(ARQUIVO_HISTORICO, dtype={"conta_id": str, "ano_mes": str})
+    df_h["valor"] = pd.to_numeric(df_h["valor"], errors="coerce").fillna(0.0)
+    df_h["dias"] = pd.to_numeric(df_h["dias"], errors="coerce").fillna(0.0)
+    df_h["dia"] = pd.to_numeric(df_h["dia"], errors="coerce").fillna(0).astype(int)
+    return df_h
+
+
+def registrar_snapshot_historico(base_df, momento=None, forcar=False):
+    """
+    Salva um snapshot diário (idealmente por volta das 23h) com os dados atuais do app.
+    Evita duplicar snapshot do mesmo dia a menos que forcar=True.
+    """
+    agora = momento or datetime.now(TZ_BR)
+    data_str = agora.strftime("%Y-%m-%d")
+    snapshot_id = agora.strftime("%Y-%m-%d %H:%M:%S")
+    ano_mes = agora.strftime("%Y-%m")
+    dia_num = int(agora.day)
+
+    hist_atual = carregar_historico_raw()
+    if not forcar and not hist_atual.empty:
+        já_existe_hoje = hist_atual["data_snapshot"].astype(str).str.startswith(data_str).any()
+        if já_existe_hoje:
+            return False, f"Snapshot de {agora.strftime('%d/%m/%Y')} já registrado."
+
+    if base_df.empty:
+        return False, "Não há contas ativas para salvar no histórico."
+
+    novo_bloco = pd.DataFrame({
+        "snapshot_id": snapshot_id,
+        "data_snapshot": snapshot_id,
+        "ano_mes": ano_mes,
+        "dia": dia_num,
+        "conta_id": base_df["conta_id"].astype(str).str.strip(),
+        "convenio": base_df["convenio"].astype(str),
+        "valor": pd.to_numeric(base_df["valor"], errors="coerce").fillna(0.0),
+        "local": base_df["local"].astype(str).str.strip(),
+        "dias": pd.to_numeric(base_df["dias"], errors="coerce").fillna(0.0),
+        "status_col_i": base_df["status_col_i"].astype(str),
+        "colaborador": base_df["colaborador"].astype(str).str.strip(),
+    })
+
+    combinado = pd.concat([hist_atual, novo_bloco], ignore_index=True)
+    combinado.to_csv(ARQUIVO_HISTORICO, index=False)
+    return True, f"Snapshot salvo ({len(novo_bloco)} contas) em {snapshot_id}."
+
+
+def processar_historico_e_finalizacoes(df_hist):
+    """
+    - Ordena sequencialmente por snapshot_id.
+    - Mantém visão aberta sequencial e visão deduplicada por conta_id (mais atualizada).
+    - Identifica contas que desapareceram entre snapshots consecutivos como finalizadas,
+      calculando os dias no setor e vinculando ao último colaborador.
+    """
+    if df_hist.empty:
+        aberta = df_hist.copy()
+        fechada = pd.DataFrame(columns=["ano_mes", "colaborador", "qtd_contas", "media_dias_finalizadas", "qtd_finalizadas"])
+        finalizadas = pd.DataFrame(columns=["conta_id", "colaborador", "local", "ano_mes_finalizacao", "data_finalizacao", "dias_no_setor", "valor"])
+        return aberta, fechada, finalizadas
+
+    df_ord = df_hist.sort_values(["snapshot_id", "conta_id"]).reset_index(drop=True)
+    aberta = df_ord.copy()
+
+    # Contas repetidas são substituídas mantendo sempre a mais recente na sequência
+    ultimas_por_conta = aberta.drop_duplicates(subset=["conta_id"], keep="last").copy()
+
+    snapshots = sorted(aberta["snapshot_id"].unique().tolist())
+    registros_finalizados = []
+
+    for i in range(1, len(snapshots)):
+        snap_ant = snapshots[i - 1]
+        snap_atual = snapshots[i]
+
+        df_ant = aberta[aberta["snapshot_id"] == snap_ant]
+        df_atual = aberta[aberta["snapshot_id"] == snap_atual]
+
+        ids_atuais = set(df_atual["conta_id"].unique())
+        sumiram = df_ant[~df_ant["conta_id"].isin(ids_atuais)]
+
+        for _, row in sumiram.iterrows():
+            registros_finalizados.append({
+                "conta_id": row["conta_id"],
+                "colaborador": row["colaborador"],
+                "local": row["local"],
+                "ano_mes_finalizacao": str(row["ano_mes"]),
+                "data_finalizacao": snap_atual,
+                "dias_no_setor": float(row["dias"]),
+                "valor": float(row["valor"]),
+            })
+
+    finalizadas = pd.DataFrame(registros_finalizados)
+
+    # Visão fechada: nome do colaborador, soma das qtds de contas (base atualizada por conta), por mês
+    agg_contas = (
+        ultimas_por_conta.groupby(["ano_mes", "colaborador"], as_index=False)
+        .agg(qtd_contas=("conta_id", "count"))
+    )
+
+    if not finalizadas.empty:
+        agg_dias = (
+            finalizadas.groupby(["ano_mes_finalizacao", "colaborador"], as_index=False)
+            .agg(
+                media_dias_finalizadas=("dias_no_setor", "mean"),
+                qtd_finalizadas=("conta_id", "count"),
+            )
+            .rename(columns={"ano_mes_finalizacao": "ano_mes"})
+        )
+        fechada = pd.merge(agg_contas, agg_dias, on=["ano_mes", "colaborador"], how="left")
+    else:
+        fechada = agg_contas.copy()
+        fechada["media_dias_finalizadas"] = pd.NA
+        fechada["qtd_finalizadas"] = 0
+
+    fechada["qtd_finalizadas"] = fechada["qtd_finalizadas"].fillna(0).astype(int)
+    fechada = fechada.sort_values(["ano_mes", "qtd_contas"], ascending=[False, False]).reset_index(drop=True)
+
+    return aberta, fechada, finalizadas
+
+
 def gerar_anexo_excel(df_filtrado):
-    """Gera um arquivo .xlsx em memória com todas as colunas da tabela filtrada."""
     buffer = io.BytesIO()
     with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
         df_filtrado.to_excel(writer, index=False, sheet_name="Contas")
@@ -181,10 +304,6 @@ def gerar_anexo_excel(df_filtrado):
 
 
 def enviar_email(colaborador, email_destino, df_contas_colab):
-    """
-    Monta o e-mail com o anexo .xlsx das contas do colaborador.
-    Enquanto MODO_SIMULACAO = True, apenas valida e simula o envio.
-    """
     data_hoje = datetime.now(TZ_BR).strftime("%d/%m/%Y")
     qtd = len(df_contas_colab)
 
@@ -219,10 +338,6 @@ def enviar_email(colaborador, email_destino, df_contas_colab):
 
 
 def validar_e_preparar_envio(colabs_selecionados, base_df, df_orig, emails_map, so_mais_10, simulacao):
-    """
-    Filtra as contas por colaborador e bloqueia envio real quando o e-mail não está cadastrado.
-    Retorna uma lista de tuplas: (colaborador, mensagem, status).
-    """
     resultados = []
     for colab in colabs_selecionados:
         mask_colab = base_df["colaborador"] == colab
@@ -257,11 +372,20 @@ with col_btn:
         st.rerun()
 
 df_original, base = carregar_dados()
+
+# Captura automática na janela das 23h (23:00 às 23:59) antes da atualização diária seguinte
+if agora_br.hour == 23:
+    registrar_snapshot_historico(base, agora_br, forcar=False)
+
 mapa_emails = carregar_emails()
 lista_locais = sorted(base["local"].unique().tolist())
 
 # --- ABAS PRINCIPAIS ---
-aba_dashboard, aba_contas = st.tabs(["Dashboard Geral", "Todas as Contas & Envios"])
+aba_dashboard, aba_contas, aba_historico = st.tabs([
+    "Dashboard Geral",
+    "Todas as Contas & Envios",
+    "Histórico",
+])
 
 
 # ==========================================
@@ -269,7 +393,7 @@ aba_dashboard, aba_contas = st.tabs(["Dashboard Geral", "Todas as Contas & Envio
 # ==========================================
 with aba_dashboard:
     locais_dash = st.multiselect(
-        "Filtrar por Local (Coluna F)",
+        "Filtrar por Setor / Local (Coluna F)",
         options=lista_locais,
         placeholder="Todos os locais",
         key="filtro_local_dash",
@@ -378,13 +502,12 @@ with aba_contas:
 
     lista_colaboradores = sorted(base["colaborador"].unique().tolist())
 
-    # --- FILTROS ---
     col_f1, col_f2, col_f3 = st.columns([1, 2, 2])
     with col_f1:
         somente_mais_10 = st.toggle("Somente contas +10 dias", value=False)
     with col_f2:
         locais_contas = st.multiselect(
-            "Filtrar por Local (Coluna F)",
+            "Filtrar por Setor / Local (Coluna F)",
             options=lista_locais,
             placeholder="Todos os locais",
             key="filtro_local_contas",
@@ -415,7 +538,6 @@ with aba_contas:
 
     st.divider()
 
-    # --- SEÇÃO DE ENVIO DE E-MAILS ---
     st.subheader("Enviar E-mail para Colaboradores")
 
     if not mapa_emails:
@@ -465,3 +587,165 @@ with aba_contas:
                 st.warning(f"**{colab}**: {detalhe}")
             else:
                 st.error(f"**{colab}**: {detalhe}")
+
+
+# ==========================================
+# ABA 3: HISTÓRICO
+# ==========================================
+with aba_historico:
+    st.subheader("Histórico de Contas e Finalizações")
+
+    col_acao1, col_acao2 = st.columns([2, 4])
+    with col_acao1:
+        if st.button("Salvar snapshot agora (teste/manual)"):
+            ok_snap, msg_snap = registrar_snapshot_historico(base, agora_br, forcar=True)
+            if ok_snap:
+                st.success(msg_snap)
+                st.rerun()
+            else:
+                st.warning(msg_snap)
+    with col_acao2:
+        st.caption(
+            "Snapshots diários são gravados automaticamente quando o app roda às **23h** "
+            "(ou manualmente pelo botão ao lado para testes)."
+        )
+
+    df_hist_raw = carregar_historico_raw()
+    aberta_hist, fechada_hist, finalizadas_hist = processar_historico_e_finalizacoes(df_hist_raw)
+
+    if aberta_hist.empty:
+        st.info(
+            "Ainda não há registros salvos no histórico. "
+            "Clique em **Salvar snapshot agora (teste/manual)** para gerar o primeiro ponto de partida ou aguarde a captura das 23h."
+        )
+    else:
+        meses_disp = sorted(aberta_hist["ano_mes"].dropna().unique().tolist(), reverse=True)
+        dias_disp = sorted(aberta_hist["dia"].dropna().unique().tolist())
+        setores_disp = sorted(aberta_hist["local"].dropna().unique().tolist())
+        colabs_hist_disp = sorted(aberta_hist["colaborador"].dropna().unique().tolist())
+
+        fh1, fh2, fh3, fh4 = st.columns(4)
+        with fh1:
+            mes_sel = st.multiselect("Mês", options=meses_disp, placeholder="Todos os meses", key="hist_mes")
+        with fh2:
+            dia_sel = st.multiselect("Dia", options=dias_disp, placeholder="Todos os dias", key="hist_dia")
+        with fh3:
+            setor_sel = st.multiselect("Setor", options=setores_disp, placeholder="Todos os setores", key="hist_setor")
+        with fh4:
+            colab_hist_sel = st.multiselect("Colaborador", options=colabs_hist_disp, placeholder="Todos os colaboradores", key="hist_colab")
+
+        mask_aberta = pd.Series(True, index=aberta_hist.index)
+        if mes_sel:
+            mask_aberta &= aberta_hist["ano_mes"].isin(mes_sel)
+        if dia_sel:
+            mask_aberta &= aberta_hist["dia"].isin(dia_sel)
+        if setor_sel:
+            mask_aberta &= aberta_hist["local"].isin(setor_sel)
+        if colab_hist_sel:
+            mask_aberta &= aberta_hist["colaborador"].isin(colab_hist_sel)
+
+        aberta_filtrada = aberta_hist[mask_aberta].copy()
+
+        mask_fin = pd.Series(True, index=finalizadas_hist.index) if not finalizadas_hist.empty else pd.Series(dtype=bool)
+        if not finalizadas_hist.empty:
+            if mes_sel:
+                mask_fin &= finalizadas_hist["ano_mes_finalizacao"].isin(mes_sel)
+            if setor_sel:
+                mask_fin &= finalizadas_hist["local"].isin(setor_sel)
+            if colab_hist_sel:
+                mask_fin &= finalizadas_hist["colaborador"].isin(colab_hist_sel)
+        fin_filtrada = finalizadas_hist[mask_fin].copy() if not finalizadas_hist.empty else pd.DataFrame()
+
+        # --- INDICADORES GERAIS ---
+        st.divider()
+        media_geral_area = fin_filtrada["dias_no_setor"].mean() if not fin_filtrada.empty else None
+        total_finalizadas_area = len(fin_filtrada) if not fin_filtrada.empty else 0
+
+        ind1, ind2, ind3 = st.columns(3)
+        ind1.metric(
+            "Média de Tempo na Área (Geral)",
+            f"{media_geral_area:.1f} dias" if media_geral_area is not None else "Sem finalizações",
+            f"{total_finalizadas_area} contas finalizadas no filtro",
+        )
+        ind2.metric(
+            "Registros na Visão Aberta",
+            f"{len(aberta_filtrada):,}".replace(",", "."),
+        )
+        ind3.metric(
+            "Contas Únicas Rastreadas",
+            f"{aberta_filtrada['conta_id'].nunique():,}".replace(",", "."),
+        )
+
+        # --- RANKING DE COLABORADORES (QTD + MÉDIA DE DIAS) ---
+        st.subheader("Ranking de Colaboradores (Quantidade de Contas e Média de Dias)")
+
+        ultimas_filtradas = aberta_filtrada.drop_duplicates(subset=["conta_id"], keep="last")
+        if ultimas_filtradas.empty:
+            st.info("Nenhuma conta encontrada para os filtros selecionados.")
+        else:
+            ranking_qtd = (
+                ultimas_filtradas.groupby("colaborador", as_index=False)
+                .agg(Qtd_Contas=("conta_id", "count"))
+            )
+            if not fin_filtrada.empty:
+                ranking_dias = (
+                    fin_filtrada.groupby("colaborador", as_index=False)
+                    .agg(Media_Dias=("dias_no_setor", "mean"))
+                )
+                ranking = pd.merge(ranking_qtd, ranking_dias, on="colaborador", how="left")
+            else:
+                ranking = ranking_qtd.copy()
+                ranking["Media_Dias"] = pd.NA
+
+            ranking = ranking.sort_values(by="Qtd_Contas", ascending=False).reset_index(drop=True)
+            ranking["Posição"] = ranking.index + 1
+
+            fig_rank = px.bar(
+                ranking,
+                x="colaborador",
+                y="Qtd_Contas",
+                text="Qtd_Contas",
+                hover_data=["Media_Dias"],
+                labels={"colaborador": "Colaborador", "Qtd_Contas": "Quantidade de Contas", "Media_Dias": "Média de Dias"},
+            )
+            fig_rank.update_traces(textposition="outside")
+            st.plotly_chart(fig_rank, use_container_width=True)
+
+            ranking_exibir = ranking[["Posição", "colaborador", "Qtd_Contas", "Media_Dias"]].copy()
+            ranking_exibir["Media_Dias"] = ranking_exibir["Media_Dias"].apply(
+                lambda x: f"{x:.1f} dias" if pd.notna(x) else "—"
+            )
+            ranking_exibir.columns = ["Posição", "Colaborador", "Qtd. de Contas", "Média de Dias no Setor"]
+            st.dataframe(ranking_exibir, use_container_width=True, hide_index=True)
+
+        st.divider()
+
+        # --- VISÃO FECHADA (POR MÊS E COLABORADOR) ---
+        st.subheader("Visão Fechada — Contas e Média de Dias por Mês e Colaborador")
+        fechada_filtrada = fechada_hist.copy()
+        if mes_sel:
+            fechada_filtrada = fechada_filtrada[fechada_filtrada["ano_mes"].isin(mes_sel)]
+        if colab_hist_sel:
+            fechada_filtrada = fechada_filtrada[fechada_filtrada["colaborador"].isin(colab_hist_sel)]
+
+        if fechada_filtrada.empty:
+            st.info("Nenhum dado na visão fechada para os filtros selecionados.")
+        else:
+            fechada_exibir = fechada_filtrada[["ano_mes", "colaborador", "qtd_contas", "media_dias_finalizadas", "qtd_finalizadas"]].copy()
+            fechada_exibir["media_dias_finalizadas"] = fechada_exibir["media_dias_finalizadas"].apply(
+                lambda x: f"{x:.1f} dias" if pd.notna(x) else "—"
+            )
+            fechada_exibir.columns = [
+                "Mês (AAAA-MM)",
+                "Colaborador",
+                "Soma Qtd. de Contas",
+                "Média de Dias (Finalizadas)",
+                "Contas Finalizadas",
+            ]
+            st.dataframe(fechada_exibir, use_container_width=True, hide_index=True)
+
+        st.divider()
+
+        # --- VISÃO ABERTA (SEQUENCIAL) ---
+        st.subheader("Visão Aberta — Dados Sequenciais")
+        st.dataframe(aberta_filtrada, use_container_width=True, hide_index=True)
