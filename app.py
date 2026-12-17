@@ -358,6 +358,8 @@ def processar_historico_e_finalizacoes(df_hist):
         fechada["media_dias_fechadas"] = pd.NA
         fechada["qtd_finalizadas"] = 0
 
+    fechada["media_dias"] = pd.to_numeric(fechada["media_dias"], errors="coerce").round(1)
+    fechada["media_dias_fechadas"] = pd.to_numeric(fechada["media_dias_fechadas"], errors="coerce").round(1)
     fechada["qtd_finalizadas"] = fechada["qtd_finalizadas"].fillna(0).astype(int)
     fechada = fechada.sort_values(["ano_mes_hosp", "qtd_contas"], ascending=[False, False]).reset_index(drop=True)
 
@@ -765,6 +767,7 @@ with aba_historico:
                 .sort_values(by="Qtd_Contas", ascending=False)
                 .reset_index(drop=True)
             )
+            ranking["Media_Dias"] = pd.to_numeric(ranking["Media_Dias"], errors="coerce").round(1)
             ranking["Posição"] = ranking.index + 1
 
             fig_rank = px.bar(
@@ -779,9 +782,6 @@ with aba_historico:
             st.plotly_chart(fig_rank, use_container_width=True)
 
             ranking_exibir = ranking[["Posição", "colaborador", "Qtd_Contas", "Media_Dias"]].copy()
-            ranking_exibir["Media_Dias"] = ranking_exibir["Media_Dias"].apply(
-                lambda x: f"{x:.1f} dias" if pd.notna(x) else "—"
-            )
             ranking_exibir.columns = ["Posição", "Colaborador", "Qtd. de Contas", "Média de Dias no Setor"]
             st.dataframe(ranking_exibir, use_container_width=True, hide_index=True)
 
@@ -806,12 +806,6 @@ with aba_historico:
                 "media_dias_fechadas",
                 "qtd_finalizadas",
             ]].copy()
-            fechada_exibir["media_dias"] = fechada_exibir["media_dias"].apply(
-                lambda x: f"{x:.1f} dias" if pd.notna(x) else "—"
-            )
-            fechada_exibir["media_dias_fechadas"] = fechada_exibir["media_dias_fechadas"].apply(
-                lambda x: f"{x:.1f} dias" if pd.notna(x) else "—"
-            )
             fechada_exibir.columns = [
                 "Mês (AAAA-MM)",
                 "Colaborador",
