@@ -1,4 +1,5 @@
 import io
+import os
 import smtplib
 from datetime import datetime
 from email.message import EmailMessage
@@ -13,6 +14,7 @@ st.set_page_config(page_title="Controle de Contas", layout="wide")
 ARQUIVO = "Pasta1.xlsm"
 ABA_BASE = 0          # Primeira aba da planilha
 ABA_EMAILS = "emails" # Aba com Coluna A = Colaborador, Coluna B = E-mail
+ARQUIVO_HISTORICO = "historico_contas.csv"
 TZ_BR = ZoneInfo("America/Sao_Paulo")
 
 # --- CONFIGURAÇÕES FUTURAS DO E-MAIL (PREENCHER DEPOIS) ---
@@ -197,10 +199,13 @@ def carregar_historico_raw():
         "status_col_i",
         "colaborador",
     ]
-    if "historico_mem" not in st.session_state:
-        st.session_state["historico_mem"] = pd.DataFrame(columns=colunas_padrao)
+    if not os.path.exists(ARQUIVO_HISTORICO):
+        return pd.DataFrame(columns=colunas_padrao)
 
-    df_h = st.session_state["historico_mem"].copy()
+    df_h = pd.read_csv(
+        ARQUIVO_HISTORICO,
+        dtype={"conta_id": str, "ano_mes": str, "ano_mes_hosp": str, "dt_ini_hosp": str},
+    )
     for col in colunas_padrao:
         if col not in df_h.columns:
             df_h[col] = ""
@@ -256,26 +261,21 @@ def registrar_snapshot_historico(base_df, momento=None, forcar=False):
         "colaborador": base_df["colaborador"].astype(str).str.strip(),
     })
 
-    combinado = (
-        pd.concat([hist_atual, novo_bloco], ignore_index=True)
-        .sort_values(["conta_id", "dias", "snapshot_id"])
-        .drop_duplicates(subset=["conta_id"], keep="last")
-        .reset_index(drop=True)
-    )
-    st.session_state["historico_mem"] = combinado
-    return True, f"Snapshot atualizado ({len(combinado)} contas únicas pelo dia no setor)."
+    combinado = pd.concat([hist_atual, novo_bloco], ignore_index=True)
+    combinado.to_csv(ARQUIVO_HISTORICO, index=False)
+    return True, f"Snapshot salvo ({len(novo_bloco)} contas) em {snapshot_id}."
 
 
 def processar_historico_e_finalizacoes(df_hist):
     """
     - Ordena sequencialmente por snapshot_id.
     - Mantém visão aberta sequencial e visão deduplicada por conta_id (mais atualizada).
-    - Identifica contas que desapareceram entre snapshots consecutivos como finalizadas,
-      calculando os dias no setor e vinculando ao último colaborador.
+    - Calcula a média de dias considerando todas as contas (não apenas as finalizadas),
+      além de manter o registro de contas que sumiram entre snapshots.
     """
     if df_hist.empty:
         aberta = df_hist.copy()
-        fechada = pd.DataFrame(columns=["ano_mes_hosp", "colaborador", "qtd_contas", "media_dias_finalizadas", "qtd_finalizadas"])
+        fechada = pd.DataFrame(columns=["ano_mes_hosp", "colaborador", "qtd_contas", "media_dias", "qtd_finalizadas"])
         finalizadas = pd.DataFrame(columns=["conta_id", "colaborador", "local", "ano_mes_hosp", "dt_ini_hosp", "data_finalizacao", "dias_no_setor", "valor"])
         return aberta, fechada, finalizadas
 
@@ -315,23 +315,23 @@ def processar_historico_e_finalizacoes(df_hist):
 
     finalizadas = pd.DataFrame(registros_finalizados)
 
+    # Média de dias considerando todas as contas atualizadas por mês e colaborador
     agg_contas = (
         ultimas_por_conta.groupby(["ano_mes_hosp", "colaborador"], as_index=False)
-        .agg(qtd_contas=("conta_id", "count"))
+        .agg(
+            qtd_contas=("conta_id", "count"),
+            media_dias=("dias", "mean"),
+        )
     )
 
     if not finalizadas.empty:
-        agg_dias = (
+        agg_fin = (
             finalizadas.groupby(["ano_mes_hosp", "colaborador"], as_index=False)
-            .agg(
-                media_dias_finalizadas=("dias_no_setor", "mean"),
-                qtd_finalizadas=("conta_id", "count"),
-            )
+            .agg(qtd_finalizadas=("conta_id", "count"))
         )
-        fechada = pd.merge(agg_contas, agg_dias, on=["ano_mes_hosp", "colaborador"], how="left")
+        fechada = pd.merge(agg_contas, agg_fin, on=["ano_mes_hosp", "colaborador"], how="left")
     else:
         fechada = agg_contas.copy()
-        fechada["media_dias_finalizadas"] = pd.NA
         fechada["qtd_finalizadas"] = 0
 
     fechada["qtd_finalizadas"] = fechada["qtd_finalizadas"].fillna(0).astype(int)
@@ -707,13 +707,14 @@ with aba_historico:
 
         # --- INDICADORES GERAIS ---
         st.divider()
-        media_geral_area = fin_filtrada["dias_no_setor"].mean() if not fin_filtrada.empty else None
+        ultimas_filtradas = aberta_filtrada.drop_duplicates(subset=["conta_id"], keep="last")
+        media_geral_area = ultimas_filtradas["dias"].mean() if not ultimas_filtradas.empty else None
         total_finalizadas_area = len(fin_filtrada) if not fin_filtrada.empty else 0
 
         ind1, ind2, ind3 = st.columns(3)
         ind1.metric(
             "Média de Tempo na Área (Geral)",
-            f"{media_geral_area:.1f} dias" if media_geral_area is not None else "Sem finalizações",
+            f"{media_geral_area:.1f} dias" if media_geral_area is not None else "—",
             f"{total_finalizadas_area} contas finalizadas no filtro",
         )
         ind2.metric(
@@ -728,25 +729,18 @@ with aba_historico:
         # --- RANKING DE COLABORADORES (QTD + MÉDIA DE DIAS) ---
         st.subheader("Ranking de Colaboradores (Quantidade de Contas e Média de Dias)")
 
-        ultimas_filtradas = aberta_filtrada.drop_duplicates(subset=["conta_id"], keep="last")
         if ultimas_filtradas.empty:
             st.info("Nenhuma conta encontrada para os filtros selecionados.")
         else:
-            ranking_qtd = (
+            ranking = (
                 ultimas_filtradas.groupby("colaborador", as_index=False)
-                .agg(Qtd_Contas=("conta_id", "count"))
-            )
-            if not fin_filtrada.empty:
-                ranking_dias = (
-                    fin_filtrada.groupby("colaborador", as_index=False)
-                    .agg(Media_Dias=("dias_no_setor", "mean"))
+                .agg(
+                    Qtd_Contas=("conta_id", "count"),
+                    Media_Dias=("dias", "mean"),
                 )
-                ranking = pd.merge(ranking_qtd, ranking_dias, on="colaborador", how="left")
-            else:
-                ranking = ranking_qtd.copy()
-                ranking["Media_Dias"] = pd.NA
-
-            ranking = ranking.sort_values(by="Qtd_Contas", ascending=False).reset_index(drop=True)
+                .sort_values(by="Qtd_Contas", ascending=False)
+                .reset_index(drop=True)
+            )
             ranking["Posição"] = ranking.index + 1
 
             fig_rank = px.bar(
@@ -780,15 +774,15 @@ with aba_historico:
         if fechada_filtrada.empty:
             st.info("Nenhum dado na visão fechada para os filtros selecionados.")
         else:
-            fechada_exibir = fechada_filtrada[["ano_mes_hosp", "colaborador", "qtd_contas", "media_dias_finalizadas", "qtd_finalizadas"]].copy()
-            fechada_exibir["media_dias_finalizadas"] = fechada_exibir["media_dias_finalizadas"].apply(
+            fechada_exibir = fechada_filtrada[["ano_mes_hosp", "colaborador", "qtd_contas", "media_dias", "qtd_finalizadas"]].copy()
+            fechada_exibir["media_dias"] = fechada_exibir["media_dias"].apply(
                 lambda x: f"{x:.1f} dias" if pd.notna(x) else "—"
             )
             fechada_exibir.columns = [
                 "Mês (AAAA-MM)",
                 "Colaborador",
                 "Soma Qtd. de Contas",
-                "Média de Dias (Finalizadas)",
+                "Média de Dias",
                 "Contas Finalizadas",
             ]
             st.dataframe(fechada_exibir, use_container_width=True, hide_index=True)
