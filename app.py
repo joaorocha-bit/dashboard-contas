@@ -120,6 +120,56 @@ def obter_mask_coluna_e(serie_e, data_referencia=None):
     return ~esta_excluida
 
 
+def render_filtros_padrao(df_base, prefixo):
+    """
+    Aplica exatamente os mesmos filtros e regras da aba Histórico:
+    - Mês (ano_mes_hosp) decrescente
+    - Data (dia_hosp > 0) crescente
+    - Setor (local) alfabético
+    - Colaborador (colaborador) alfabético
+    """
+    meses_disp = sorted(
+        [m for m in df_base["ano_mes_hosp"].dropna().unique().tolist() if str(m).strip()],
+        reverse=True,
+    )
+    dias_disp = sorted(
+        [int(d) for d in df_base["dia_hosp"].dropna().unique().tolist() if int(d) > 0]
+    )
+    setores_disp = sorted(
+        [s for s in df_base["local"].dropna().unique().tolist() if str(s).strip()]
+    )
+    colabs_disp = sorted(
+        [c for c in df_base["colaborador"].dropna().unique().tolist() if str(c).strip()]
+    )
+
+    f1, f2, f3, f4 = st.columns(4)
+    with f1:
+        mes_sel = st.multiselect("Mês", options=meses_disp, placeholder="Todos os meses", key=f"{prefixo}_mes")
+    with f2:
+        dia_sel = st.multiselect("Data", options=dias_disp, placeholder="Todas as datas", key=f"{prefixo}_dia")
+    with f3:
+        setor_sel = st.multiselect("Setor", options=setores_disp, placeholder="Todos os setores", key=f"{prefixo}_setor")
+    with f4:
+        colab_sel = st.multiselect("Colaborador", options=colabs_disp, placeholder="Todos os colaboradores", key=f"{prefixo}_colab")
+
+    mask = pd.Series(True, index=df_base.index)
+    if mes_sel:
+        mask &= df_base["ano_mes_hosp"].isin(mes_sel)
+    if dia_sel:
+        mask &= df_base["dia_hosp"].isin(dia_sel)
+    if setor_sel:
+        mask &= df_base["local"].isin(setor_sel)
+    if colab_sel:
+        mask &= df_base["colaborador"].isin(colab_sel)
+
+    return mask, {
+        "mes": mes_sel,
+        "dia": dia_sel,
+        "setor": setor_sel,
+        "colaborador": colab_sel,
+    }
+
+
 @st.cache_data(ttl=600)
 def carregar_dados():
     df = pd.read_excel(ARQUIVO, sheet_name=ABA_BASE, skiprows=4, engine="openpyxl")
@@ -448,7 +498,6 @@ if agora_br.hour == 23:
     registrar_snapshot_historico(base, agora_br, forcar=False)
 
 mapa_emails = carregar_emails()
-lista_locais = sorted(base["local"].unique().tolist())
 
 # --- ABAS PRINCIPAIS ---
 aba_dashboard, aba_contas, aba_historico = st.tabs([
@@ -462,16 +511,9 @@ aba_dashboard, aba_contas, aba_historico = st.tabs([
 # ABA 1: DASHBOARD GERAL
 # ==========================================
 with aba_dashboard:
-    locais_dash = st.multiselect(
-        "Filtrar por Setor / Local (Coluna F)",
-        options=lista_locais,
-        placeholder="Todos os locais",
-        key="filtro_local_dash",
-    )
-
-    mask_local_dash = base["local"].isin(locais_dash) if locais_dash else pd.Series(True, index=base.index)
-    base_dash = base[mask_local_dash]
-    df_orig_dash = df_original[mask_local_dash]
+    mask_dash, _ = render_filtros_padrao(base, "dash")
+    base_dash = base[mask_dash]
+    df_orig_dash = df_original[mask_dash]
 
     st.subheader("Dia Hoje — Resumo Geral")
 
@@ -501,7 +543,7 @@ with aba_dashboard:
     with col_esq:
         st.subheader("Volume Total de Contas por Colaborador")
         if base_dash.empty:
-            st.info("Nenhuma conta encontrada para o local selecionado.")
+            st.info("Nenhuma conta encontrada para os filtros selecionados.")
         else:
             resumo_total = (
                 base_dash.groupby("colaborador", as_index=False)
@@ -573,32 +615,12 @@ with aba_dashboard:
 with aba_contas:
     st.subheader("Base Completa de Contas")
 
-    lista_colaboradores = sorted(base["colaborador"].unique().tolist())
+    somente_mais_10 = st.toggle("Somente contas +10 dias", value=False, key="contas_mais_10")
+    mask_padrao_contas, _ = render_filtros_padrao(base, "contas")
 
-    col_f1, col_f2, col_f3 = st.columns([1, 2, 2])
-    with col_f1:
-        somente_mais_10 = st.toggle("Somente contas +10 dias", value=False)
-    with col_f2:
-        locais_contas = st.multiselect(
-            "Filtrar por Setor / Local (Coluna F)",
-            options=lista_locais,
-            placeholder="Todos os locais",
-            key="filtro_local_contas",
-        )
-    with col_f3:
-        colabs_filtro = st.multiselect(
-            "Filtrar por Colaborador (selecione ou digite o nome)",
-            options=lista_colaboradores,
-            placeholder="Todos os colaboradores",
-        )
-
-    mask_tabela = pd.Series(True, index=base.index)
+    mask_tabela = mask_padrao_contas.copy()
     if somente_mais_10:
         mask_tabela &= base["dias"] > 10
-    if locais_contas:
-        mask_tabela &= base["local"].isin(locais_contas)
-    if colabs_filtro:
-        mask_tabela &= base["colaborador"].isin(colabs_filtro)
 
     df_exibir = df_original[mask_tabela]
     valor_filtrado = base.loc[mask_tabela, "valor"].sum()
@@ -613,6 +635,12 @@ with aba_contas:
 
     st.subheader("Enviar E-mail para Colaboradores")
 
+    base_envio = base[mask_padrao_contas]
+    df_orig_envio = df_original[mask_padrao_contas]
+    lista_colaboradores_envio = sorted(
+        [c for c in base_envio["colaborador"].dropna().unique().tolist() if str(c).strip()]
+    )
+
     if not mapa_emails:
         st.info(
             "A aba **'emails'** ainda não foi encontrada na planilha `Pasta1.xlsm` ou não tem e-mails válidos preenchidos. "
@@ -620,16 +648,17 @@ with aba_contas:
             "o app fará o vínculo automaticamente."
         )
 
-    selecionar_todos = st.checkbox("Selecionar todos os colaboradores", value=False)
+    selecionar_todos = st.checkbox("Selecionar todos os colaboradores", value=False, key="contas_sel_todos")
 
     if selecionar_todos:
-        colabs_envio = lista_colaboradores
+        colabs_envio = lista_colaboradores_envio
         st.caption(f"Todos os **{len(colabs_envio)}** colaboradores selecionados.")
     else:
         colabs_envio = st.multiselect(
             "Selecione os colaboradores que receberão o e-mail",
-            options=lista_colaboradores,
+            options=lista_colaboradores_envio,
             placeholder="Escolha um ou mais colaboradores",
+            key="contas_envio_colabs",
         )
 
     com_email_sel = sum(1 for c in colabs_envio if c.upper() in mapa_emails)
@@ -642,9 +671,6 @@ with aba_contas:
 
     if somente_mais_10:
         st.caption("Aviso: o filtro **Somente contas +10 dias** está ativo — os anexos conterão apenas contas +10 dias.")
-
-    base_envio = base[base["local"].isin(locais_contas)] if locais_contas else base
-    df_orig_envio = df_original[base["local"].isin(locais_contas)] if locais_contas else df_original
 
     if st.button("Enviar E-mail", type="primary", disabled=(len(colabs_envio) == 0)):
         resultados = validar_e_preparar_envio(
@@ -692,35 +718,10 @@ with aba_historico:
             "Clique em **Salvar snapshot agora (teste/manual)** para gerar o primeiro ponto de partida ou aguarde a captura das 23h."
         )
     else:
-        meses_disp = sorted(
-            [m for m in aberta_hist["ano_mes_hosp"].dropna().unique().tolist() if str(m).strip()],
-            reverse=True,
-        )
-        dias_disp = sorted(
-            [int(d) for d in aberta_hist["dia_hosp"].dropna().unique().tolist() if int(d) > 0]
-        )
-        setores_disp = sorted(aberta_hist["local"].dropna().unique().tolist())
-        colabs_hist_disp = sorted(aberta_hist["colaborador"].dropna().unique().tolist())
-
-        fh1, fh2, fh3, fh4 = st.columns(4)
-        with fh1:
-            mes_sel = st.multiselect("Mês", options=meses_disp, placeholder="Todos os meses", key="hist_mes")
-        with fh2:
-            dia_sel = st.multiselect("Data", options=dias_disp, placeholder="Todas as datas", key="hist_dia")
-        with fh3:
-            setor_sel = st.multiselect("Setor", options=setores_disp, placeholder="Todos os setores", key="hist_setor")
-        with fh4:
-            colab_hist_sel = st.multiselect("Colaborador", options=colabs_hist_disp, placeholder="Todos os colaboradores", key="hist_colab")
-
-        mask_aberta = pd.Series(True, index=aberta_hist.index)
-        if mes_sel:
-            mask_aberta &= aberta_hist["ano_mes_hosp"].isin(mes_sel)
-        if dia_sel:
-            mask_aberta &= aberta_hist["dia_hosp"].isin(dia_sel)
-        if setor_sel:
-            mask_aberta &= aberta_hist["local"].isin(setor_sel)
-        if colab_hist_sel:
-            mask_aberta &= aberta_hist["colaborador"].isin(colab_hist_sel)
+        mask_aberta, filtros_hist = render_filtros_padrao(aberta_hist, "hist")
+        mes_sel = filtros_hist["mes"]
+        setor_sel = filtros_hist["setor"]
+        colab_hist_sel = filtros_hist["colaborador"]
 
         aberta_filtrada = aberta_hist[mask_aberta].copy()
 
