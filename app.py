@@ -515,7 +515,7 @@ with aba_dashboard:
     base_dash = base[mask_dash]
     df_orig_dash = df_original[mask_dash]
 
-    st.subheader("Dia Hoje — Resumo Geral")
+    st.subheader("Resumo Geral")
 
     qtd_total = len(base_dash)
     valor_total = base_dash["valor"].sum()
@@ -569,7 +569,7 @@ with aba_dashboard:
         st.subheader("Volume de Devoluções por Colaborador")
         base_devolu = base_dash[mask_devolu]
         if base_devolu.empty:
-            st.info("Nenhuma devolução encontrada (texto 'DEVOLU' na Coluna I).")
+            st.info("Nenhuma devolução encontrada.")
         else:
             resumo_devolu = (
                 base_devolu.groupby("colaborador", as_index=False)
@@ -594,7 +594,7 @@ with aba_dashboard:
 
     st.divider()
 
-    st.subheader("Aviso Separado — Particular e IPE")
+    st.subheader("Particular e IPE")
     mask_part_ipe = base_dash["convenio"].str.contains("PARTICULAR|IPE", case=False, na=False)
     qtd_part_ipe = int(mask_part_ipe.sum())
     valor_part_ipe = base_dash.loc[mask_part_ipe, "valor"].sum()
@@ -664,7 +664,7 @@ with aba_contas:
     com_email_sel = sum(1 for c in colabs_envio if c.upper() in mapa_emails)
     sem_email_sel = len(colabs_envio) - com_email_sel
     st.caption(
-        f"E-mails carregados da aba 'emails': **{len(mapa_emails)}** | "
+        f"E-mails carregados: **{len(mapa_emails)}** | "
         f"Selecionados com e-mail: **{com_email_sel}** | "
         f"Sem e-mail cadastrado: **{sem_email_sel}**"
     )
@@ -696,7 +696,7 @@ with aba_historico:
 
     col_acao1, col_acao2 = st.columns([2, 4])
     with col_acao1:
-        if st.button("Salvar snapshot agora (teste/manual)"):
+        if st.button("Salvar Manualmente"):
             ok_snap, msg_snap = registrar_snapshot_historico(base, agora_br, forcar=True)
             if ok_snap:
                 st.success(msg_snap)
@@ -705,8 +705,8 @@ with aba_historico:
                 st.warning(msg_snap)
     with col_acao2:
         st.caption(
-            "Snapshots diários são gravados automaticamente quando o app roda às **23h** "
-            "(ou manualmente pelo botão ao lado para testes)."
+            "Históricos diários são gravados automaticamente"
+            "(ou manualmente pelo botão ao lado)."
         )
 
     df_hist_raw = carregar_historico_raw()
@@ -714,8 +714,8 @@ with aba_historico:
 
     if aberta_hist.empty:
         st.info(
-            "Ainda não há registros salvos no histórico. "
-            "Clique em **Salvar snapshot agora (teste/manual)** para gerar o primeiro ponto de partida ou aguarde a captura das 23h."
+            "Ainda não há registros salvos no histórico."
+        
         )
     else:
         mask_aberta, filtros_hist = render_filtros_padrao(aberta_hist, "hist")
