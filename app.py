@@ -343,6 +343,7 @@ def processar_historico_e_finalizacoes(df_hist):
             "colaborador",
             "local",
             "ano_mes_hosp",
+            "dia_hosp",
             "dt_ini_hosp",
             "data_finalizacao",
             "dias_no_setor",
@@ -378,6 +379,7 @@ def processar_historico_e_finalizacoes(df_hist):
                 "colaborador": row["colaborador"],
                 "local": row["local"],
                 "ano_mes_hosp": str(row["ano_mes_hosp"]),
+                "dia_hosp": int(row["dia_hosp"]),
                 "dt_ini_hosp": str(row["dt_ini_hosp"]),
                 "data_finalizacao": snap_atual,
                 "dias_no_setor": float(row["dias"]),
@@ -515,7 +517,7 @@ with aba_dashboard:
     base_dash = base[mask_dash]
     df_orig_dash = df_original[mask_dash]
 
-    st.subheader("Resumo Geral")
+    st.subheader("Dia Hoje — Resumo Geral")
 
     qtd_total = len(base_dash)
     valor_total = base_dash["valor"].sum()
@@ -569,7 +571,7 @@ with aba_dashboard:
         st.subheader("Volume de Devoluções por Colaborador")
         base_devolu = base_dash[mask_devolu]
         if base_devolu.empty:
-            st.info("Nenhuma devolução encontrada.")
+            st.info("Nenhuma devolução encontrada (texto 'DEVOLU' na Coluna I).")
         else:
             resumo_devolu = (
                 base_devolu.groupby("colaborador", as_index=False)
@@ -594,7 +596,7 @@ with aba_dashboard:
 
     st.divider()
 
-    st.subheader("Particular e IPE")
+    st.subheader("Aviso Separado — Particular e IPE")
     mask_part_ipe = base_dash["convenio"].str.contains("PARTICULAR|IPE", case=False, na=False)
     qtd_part_ipe = int(mask_part_ipe.sum())
     valor_part_ipe = base_dash.loc[mask_part_ipe, "valor"].sum()
@@ -664,7 +666,7 @@ with aba_contas:
     com_email_sel = sum(1 for c in colabs_envio if c.upper() in mapa_emails)
     sem_email_sel = len(colabs_envio) - com_email_sel
     st.caption(
-        f"E-mails carregados: **{len(mapa_emails)}** | "
+        f"E-mails carregados da aba 'emails': **{len(mapa_emails)}** | "
         f"Selecionados com e-mail: **{com_email_sel}** | "
         f"Sem e-mail cadastrado: **{sem_email_sel}**"
     )
@@ -696,7 +698,7 @@ with aba_historico:
 
     col_acao1, col_acao2 = st.columns([2, 4])
     with col_acao1:
-        if st.button("Salvar Manualmente"):
+        if st.button("Salvar snapshot agora (teste/manual)"):
             ok_snap, msg_snap = registrar_snapshot_historico(base, agora_br, forcar=True)
             if ok_snap:
                 st.success(msg_snap)
@@ -705,8 +707,8 @@ with aba_historico:
                 st.warning(msg_snap)
     with col_acao2:
         st.caption(
-            "Históricos diários são gravados automaticamente"
-            "(ou manualmente pelo botão ao lado)."
+            "Snapshots diários são gravados automaticamente quando o app roda às **23h** "
+            "(ou manualmente pelo botão ao lado para testes)."
         )
 
     df_hist_raw = carregar_historico_raw()
@@ -714,12 +716,13 @@ with aba_historico:
 
     if aberta_hist.empty:
         st.info(
-            "Ainda não há registros salvos no histórico."
-        
+            "Ainda não há registros salvos no histórico. "
+            "Clique em **Salvar snapshot agora (teste/manual)** para gerar o primeiro ponto de partida ou aguarde a captura das 23h."
         )
     else:
         mask_aberta, filtros_hist = render_filtros_padrao(aberta_hist, "hist")
         mes_sel = filtros_hist["mes"]
+        dia_sel = filtros_hist["dia"]
         setor_sel = filtros_hist["setor"]
         colab_hist_sel = filtros_hist["colaborador"]
 
@@ -729,31 +732,90 @@ with aba_historico:
         if not finalizadas_hist.empty:
             if mes_sel:
                 mask_fin &= finalizadas_hist["ano_mes_hosp"].isin(mes_sel)
+            if dia_sel and "dia_hosp" in finalizadas_hist.columns:
+                mask_fin &= finalizadas_hist["dia_hosp"].isin(dia_sel)
             if setor_sel:
                 mask_fin &= finalizadas_hist["local"].isin(setor_sel)
             if colab_hist_sel:
                 mask_fin &= finalizadas_hist["colaborador"].isin(colab_hist_sel)
         fin_filtrada = finalizadas_hist[mask_fin].copy() if not finalizadas_hist.empty else pd.DataFrame()
 
-        # --- INDICADORES GERAIS ---
+        # --- INDICADORES GERAIS (VISÃO HOSPITALAR: BACKLOG, VAZÃO, LEAD TIME E EXPOSIÇÃO) ---
         st.divider()
         ultimas_filtradas = aberta_filtrada.drop_duplicates(subset=["conta_id"], keep="last")
-        media_geral_area = ultimas_filtradas["dias"].mean() if not ultimas_filtradas.empty else None
-        total_finalizadas_area = len(fin_filtrada) if not fin_filtrada.empty else 0
+        ids_finalizadas_geral = set(finalizadas_hist["conta_id"].unique()) if not finalizadas_hist.empty else set()
+        abertas_ativas = ultimas_filtradas[~ultimas_filtradas["conta_id"].isin(ids_finalizadas_geral)].copy()
 
-        ind1, ind2, ind3 = st.columns(3)
-        ind1.metric(
-            "Média de Tempo na Área (Geral)",
+        qtd_abertas_ativas = len(abertas_ativas)
+        valor_aberto_ativo = abertas_ativas["valor"].sum() if not abertas_ativas.empty else 0.0
+
+        qtd_finalizadas = len(fin_filtrada)
+        valor_finalizado = fin_filtrada["valor"].sum() if not fin_filtrada.empty else 0.0
+
+        total_base_fluxo = qtd_abertas_ativas + qtd_finalizadas
+        taxa_finalizacao = (qtd_finalizadas / total_base_fluxo * 100.0) if total_base_fluxo > 0 else None
+
+        mask_abertas_mais_10 = abertas_ativas["dias"] > 10 if not abertas_ativas.empty else pd.Series(dtype=bool)
+        qtd_abertas_mais_10 = int(mask_abertas_mais_10.sum()) if not abertas_ativas.empty else 0
+        valor_abertas_mais_10 = abertas_ativas.loc[mask_abertas_mais_10, "valor"].sum() if qtd_abertas_mais_10 > 0 else 0.0
+        pct_abertas_mais_10 = (qtd_abertas_mais_10 / qtd_abertas_ativas * 100.0) if qtd_abertas_ativas > 0 else 0.0
+
+        media_dias_fin = fin_filtrada["dias_no_setor"].mean() if not fin_filtrada.empty else None
+        mediana_dias_fin = fin_filtrada["dias_no_setor"].median() if not fin_filtrada.empty else None
+
+        media_dias_abertas = abertas_ativas["dias"].mean() if not abertas_ativas.empty else None
+        mediana_dias_abertas = abertas_ativas["dias"].median() if not abertas_ativas.empty else None
+
+        media_geral_area = ultimas_filtradas["dias"].mean() if not ultimas_filtradas.empty else None
+
+        ticket_medio_aberto = (valor_aberto_ativo / qtd_abertas_ativas) if qtd_abertas_ativas > 0 else None
+        ticket_medio_fin = (valor_finalizado / qtd_finalizadas) if qtd_finalizadas > 0 else None
+
+        # Linha 1: Volume, Vazão e Aging Crítico
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric(
+            "Contas em Aberto (Ativas)",
+            f"{qtd_abertas_ativas:,}".replace(",", "."),
+            f"Valor: {formatar_brl(valor_aberto_ativo)}",
+        )
+        k2.metric(
+            "Contas Finalizadas",
+            f"{qtd_finalizadas:,}".replace(",", "."),
+            f"Valor: {formatar_brl(valor_finalizado)}",
+        )
+        k3.metric(
+            "Taxa de Finalização (Vazão)",
+            f"{taxa_finalizacao:.1f}%" if taxa_finalizacao is not None else "—",
+            f"Base total: {total_base_fluxo:,} contas".replace(",", "."),
+        )
+        k4.metric(
+            "Backlog Crítico (+10 dias)",
+            f"{qtd_abertas_mais_10:,}".replace(",", "."),
+            f"{pct_abertas_mais_10:.1f}% do aberto | {formatar_brl(valor_abertas_mais_10)}",
+            delta_color="inverse",
+        )
+
+        # Linha 2: Tempo de Permanência (Média + Mediana) e Ticket Médio
+        k5, k6, k7, k8 = st.columns(4)
+        k5.metric(
+            "Média de Tempo (Finalizadas)",
+            f"{media_dias_fin:.1f} dias" if media_dias_fin is not None else "—",
+            f"Mediana: {mediana_dias_fin:.1f} dias" if mediana_dias_fin is not None else "Sem finalizações no filtro",
+        )
+        k6.metric(
+            "Média de Tempo (Em Aberto)",
+            f"{media_dias_abertas:.1f} dias" if media_dias_abertas is not None else "—",
+            f"Mediana: {mediana_dias_abertas:.1f} dias" if mediana_dias_abertas is not None else "Sem contas em aberto",
+        )
+        k7.metric(
+            "Média de Tempo (Geral)",
             f"{media_geral_area:.1f} dias" if media_geral_area is not None else "—",
-            f"{total_finalizadas_area} contas finalizadas no filtro",
+            f"{len(ultimas_filtradas):,} contas rastreadas".replace(",", "."),
         )
-        ind2.metric(
-            "Registros na Visão Aberta",
-            f"{len(aberta_filtrada):,}".replace(",", "."),
-        )
-        ind3.metric(
-            "Contas Únicas Rastreadas",
-            f"{aberta_filtrada['conta_id'].nunique():,}".replace(",", "."),
+        k8.metric(
+            "Ticket Médio (Em Aberto)",
+            formatar_brl(ticket_medio_aberto) if ticket_medio_aberto is not None else "—",
+            f"Finalizadas: {formatar_brl(ticket_medio_fin)}" if ticket_medio_fin is not None else "Finalizadas: —",
         )
 
         # --- RANKING DE COLABORADORES (QTD + MÉDIA DE DIAS) ---
