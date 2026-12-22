@@ -42,6 +42,46 @@ def limpar_valor(serie):
     )
 
 
+def limpar_numero(serie):
+    if pd.api.types.is_numeric_dtype(serie):
+        return pd.to_numeric(serie, errors="coerce")
+    return (
+        serie.astype(str)
+        .str.replace(",", ".", regex=False)
+        .str.extract(r"(-?\d+(?:\.\d+)?)", expand=False)
+        .pipe(pd.to_numeric, errors="coerce")
+    )
+
+
+def normalizar_nome_coluna(nome):
+    return " ".join(str(nome).strip().lower().split())
+
+
+def obter_coluna_por_nome(df, nomes_possiveis, fallback_idx=None):
+    mapa = {normalizar_nome_coluna(c): c for c in df.columns}
+    for nome in nomes_possiveis:
+        chave = normalizar_nome_coluna(nome)
+        if chave in mapa:
+            return df[mapa[chave]]
+    if fallback_idx is not None and fallback_idx < df.shape[1]:
+        return df.iloc[:, fallback_idx]
+    return pd.Series(pd.NA, index=df.index)
+
+
+def media_valida(serie):
+    if serie is None or len(serie) == 0:
+        return None
+    s = pd.to_numeric(serie, errors="coerce").dropna()
+    return float(s.mean()) if not s.empty else None
+
+
+def mediana_valida(serie):
+    if serie is None or len(serie) == 0:
+        return None
+    s = pd.to_numeric(serie, errors="coerce").dropna()
+    return float(s.median()) if not s.empty else None
+
+
 def formatar_brl(valor):
     return f"R$ {valor:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
 
@@ -179,23 +219,24 @@ def carregar_dados():
     col_d = limpar_valor(df.iloc[:, 3])
     col_e = df.iloc[:, 4]
     col_f = df.iloc[:, 5].fillna("Não informado").astype(str).str.strip()
-    col_g = df.iloc[:, 6]
     col_i = df.iloc[:, 8].fillna("").astype(str)
     col_k = df.iloc[:, 10].fillna("Não informado").astype(str).str.strip()
 
+    col_dias_local = obter_coluna_por_nome(
+        df,
+        ["DIas Local Atual", "Dias Local Atual", "Dias no Local Atual"],
+        fallback_idx=6,
+    )
+    col_dias_total = obter_coluna_por_nome(
+        df,
+        ["Dias Total", "Dias Totais", "Total Dias"],
+    )
+
+    dias_local_atual = limpar_numero(col_dias_local)
+    dias_total = limpar_numero(col_dias_total)
+
     agora_br = datetime.now(TZ_BR)
     hoje = pd.Timestamp(agora_br.year, agora_br.month, agora_br.day)
-
-    if pd.api.types.is_numeric_dtype(col_g):
-        dias = col_g.fillna(0)
-    else:
-        datas = pd.to_datetime(col_g, dayfirst=True, errors="coerce")
-        if getattr(datas.dt, "tz", None) is not None:
-            datas = datas.dt.tz_convert(TZ_BR).dt.tz_localize(None)
-        if datas.notna().any():
-            dias = (hoje - datas.dt.normalize()).dt.days.fillna(0)
-        else:
-            dias = pd.to_numeric(col_g, errors="coerce").fillna(0)
 
     mask_validas = col_a.notna() & (col_a.astype(str).str.strip() != "")
     mask_data_e = obter_mask_coluna_e(col_e, hoje)
@@ -213,7 +254,9 @@ def carregar_dados():
         "ano_mes_hosp": ano_mes_hosp,
         "dia_hosp": dia_hosp,
         "local": col_f,
-        "dias": pd.to_numeric(dias, errors="coerce").fillna(0.0),
+        "dias": dias_local_atual.fillna(0.0),
+        "dias_local_atual": dias_local_atual,
+        "dias_total": dias_total,
         "status_col_i": col_i,
         "colaborador": col_k,
     })
@@ -246,6 +289,8 @@ def carregar_historico_raw():
         "valor",
         "local",
         "dias",
+        "dias_local_atual",
+        "dias_total",
         "status_col_i",
         "colaborador",
     ]
@@ -258,7 +303,7 @@ def carregar_historico_raw():
     )
     for col in colunas_padrao:
         if col not in df_h.columns:
-            df_h[col] = ""
+            df_h[col] = pd.NA if col in ("dias_local_atual", "dias_total") else ""
 
     datas_h = parse_datas_coluna_e(df_h["dt_ini_hosp"])
     mask_dt_h = datas_h.notna()
@@ -269,6 +314,8 @@ def carregar_historico_raw():
 
     df_h["valor"] = pd.to_numeric(df_h["valor"], errors="coerce").fillna(0.0)
     df_h["dias"] = pd.to_numeric(df_h["dias"], errors="coerce").fillna(0.0)
+    df_h["dias_local_atual"] = pd.to_numeric(df_h["dias_local_atual"], errors="coerce").fillna(df_h["dias"])
+    df_h["dias_total"] = pd.to_numeric(df_h["dias_total"], errors="coerce")
     df_h["dia"] = pd.to_numeric(df_h["dia"], errors="coerce").fillna(0).astype(int)
     df_h["dia_hosp"] = pd.to_numeric(df_h["dia_hosp"], errors="coerce").fillna(0).astype(int)
     return df_h
@@ -295,6 +342,9 @@ def registrar_snapshot_historico(base_df, momento=None, forcar=False):
     if base_df.empty:
         return False, "Não há contas ativas para salvar no histórico."
 
+    dias_local = pd.to_numeric(base_df["dias_local_atual"], errors="coerce")
+    dias_tot = pd.to_numeric(base_df["dias_total"], errors="coerce")
+
     novo_bloco = pd.DataFrame({
         "snapshot_id": snapshot_id,
         "data_snapshot": snapshot_id,
@@ -307,7 +357,9 @@ def registrar_snapshot_historico(base_df, momento=None, forcar=False):
         "convenio": base_df["convenio"].astype(str),
         "valor": pd.to_numeric(base_df["valor"], errors="coerce").fillna(0.0),
         "local": base_df["local"].astype(str).str.strip(),
-        "dias": pd.to_numeric(base_df["dias"], errors="coerce").fillna(0.0),
+        "dias": dias_local.fillna(0.0),
+        "dias_local_atual": dias_local,
+        "dias_total": dias_tot,
         "status_col_i": base_df["status_col_i"].astype(str),
         "colaborador": base_df["colaborador"].astype(str).str.strip(),
     })
@@ -326,7 +378,7 @@ def registrar_snapshot_historico(base_df, momento=None, forcar=False):
 def processar_historico_e_finalizacoes(df_hist):
     """
     - Mantém visão aberta sequencial sem duplicar conta_id (sempre o registro mais recente).
-    - Calcula a média de dias de todas as contas e também a média de dias das contas fechadas.
+    - Calcula as médias de Dias Local Atual e Dias Total (geral e contas fechadas).
     """
     if df_hist.empty:
         aberta = df_hist.copy()
@@ -334,8 +386,10 @@ def processar_historico_e_finalizacoes(df_hist):
             "ano_mes_hosp",
             "colaborador",
             "qtd_contas",
-            "media_dias",
-            "media_dias_fechadas",
+            "media_dias_local",
+            "media_dias_total",
+            "media_dias_local_fechadas",
+            "media_dias_total_fechadas",
             "qtd_finalizadas",
         ])
         finalizadas = pd.DataFrame(columns=[
@@ -346,7 +400,8 @@ def processar_historico_e_finalizacoes(df_hist):
             "dia_hosp",
             "dt_ini_hosp",
             "data_finalizacao",
-            "dias_no_setor",
+            "dias_local_atual",
+            "dias_total",
             "valor",
         ])
         return aberta, fechada, finalizadas
@@ -374,6 +429,8 @@ def processar_historico_e_finalizacoes(df_hist):
         sumiram = df_ant[~df_ant["conta_id"].isin(ids_atuais)]
 
         for _, row in sumiram.iterrows():
+            val_local = pd.to_numeric(row["dias_local_atual"], errors="coerce")
+            val_total = pd.to_numeric(row["dias_total"], errors="coerce")
             registros_finalizados.append({
                 "conta_id": row["conta_id"],
                 "colaborador": row["colaborador"],
@@ -382,7 +439,8 @@ def processar_historico_e_finalizacoes(df_hist):
                 "dia_hosp": int(row["dia_hosp"]),
                 "dt_ini_hosp": str(row["dt_ini_hosp"]),
                 "data_finalizacao": snap_atual,
-                "dias_no_setor": float(row["dias"]),
+                "dias_local_atual": float(val_local) if pd.notna(val_local) else float("nan"),
+                "dias_total": float(val_total) if pd.notna(val_total) else float("nan"),
                 "valor": float(row["valor"]),
             })
 
@@ -392,7 +450,8 @@ def processar_historico_e_finalizacoes(df_hist):
         ultimas_por_conta.groupby(["ano_mes_hosp", "colaborador"], as_index=False)
         .agg(
             qtd_contas=("conta_id", "count"),
-            media_dias=("dias", "mean"),
+            media_dias_local=("dias_local_atual", "mean"),
+            media_dias_total=("dias_total", "mean"),
         )
     )
 
@@ -400,18 +459,22 @@ def processar_historico_e_finalizacoes(df_hist):
         agg_fin = (
             finalizadas.groupby(["ano_mes_hosp", "colaborador"], as_index=False)
             .agg(
-                media_dias_fechadas=("dias_no_setor", "mean"),
+                media_dias_local_fechadas=("dias_local_atual", "mean"),
+                media_dias_total_fechadas=("dias_total", "mean"),
                 qtd_finalizadas=("conta_id", "count"),
             )
         )
         fechada = pd.merge(agg_contas, agg_fin, on=["ano_mes_hosp", "colaborador"], how="left")
     else:
         fechada = agg_contas.copy()
-        fechada["media_dias_fechadas"] = pd.NA
+        fechada["media_dias_local_fechadas"] = pd.NA
+        fechada["media_dias_total_fechadas"] = pd.NA
         fechada["qtd_finalizadas"] = 0
 
-    fechada["media_dias"] = pd.to_numeric(fechada["media_dias"], errors="coerce").round(1)
-    fechada["media_dias_fechadas"] = pd.to_numeric(fechada["media_dias_fechadas"], errors="coerce").round(1)
+    fechada["media_dias_local"] = pd.to_numeric(fechada["media_dias_local"], errors="coerce").round(1)
+    fechada["media_dias_total"] = pd.to_numeric(fechada["media_dias_total"], errors="coerce").round(1)
+    fechada["media_dias_local_fechadas"] = pd.to_numeric(fechada["media_dias_local_fechadas"], errors="coerce").round(1)
+    fechada["media_dias_total_fechadas"] = pd.to_numeric(fechada["media_dias_total_fechadas"], errors="coerce").round(1)
     fechada["qtd_finalizadas"] = fechada["qtd_finalizadas"].fillna(0).astype(int)
     fechada = fechada.sort_values(["ano_mes_hosp", "qtd_contas"], ascending=[False, False]).reset_index(drop=True)
 
@@ -530,13 +593,15 @@ with aba_dashboard:
     qtd_devolu = int(mask_devolu.sum())
     valor_devolu = base_dash.loc[mask_devolu, "valor"].sum()
 
-    media_dias_setor = base_dash["dias"].mean() if not base_dash.empty else None
+    media_dias_local_dash = media_valida(base_dash["dias_local_atual"])
+    media_dias_total_dash = media_valida(base_dash["dias_total"])
 
-    m1, m2, m3, m4 = st.columns(4)
+    m1, m2, m3, m4, m5 = st.columns(5)
     m1.metric("Contas Total (Qtd)", f"{qtd_total:,}".replace(",", "."), f"Valor: {formatar_brl(valor_total)}")
     m2.metric("Contas +10 Dias (Qtd)", f"{qtd_mais_10:,}".replace(",", "."), f"Valor: {formatar_brl(valor_mais_10)}", delta_color="inverse")
     m3.metric("Total Devoluções (Qtd)", f"{qtd_devolu:,}".replace(",", "."), f"Valor: {formatar_brl(valor_devolu)}", delta_color="inverse")
-    m4.metric("Média de Dias no Setor", f"{media_dias_setor:.1f} dias" if media_dias_setor is not None else "—")
+    m4.metric("Média Dias Local Atual", f"{media_dias_local_dash:.1f} dias" if media_dias_local_dash is not None else "—")
+    m5.metric("Média Dias Total", f"{media_dias_total_dash:.1f} dias" if media_dias_total_dash is not None else "—")
 
     st.divider()
 
@@ -624,13 +689,18 @@ with aba_contas:
     if somente_mais_10:
         mask_tabela &= base["dias"] > 10
 
+    base_tabela = base[mask_tabela]
     df_exibir = df_original[mask_tabela]
-    valor_filtrado = base.loc[mask_tabela, "valor"].sum()
+    valor_filtrado = base_tabela["valor"].sum()
+    media_dias_local_contas = media_valida(base_tabela["dias_local_atual"])
+    media_dias_total_contas = media_valida(base_tabela["dias_total"])
 
-    st.caption(
-        f"Exibindo **{len(df_exibir)}** contas | "
-        f"Valor total filtrado: **{formatar_brl(valor_filtrado)}**"
-    )
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Contas Filtradas (Qtd)", f"{len(df_exibir):,}".replace(",", "."))
+    c2.metric("Valor Total Filtrado", formatar_brl(valor_filtrado))
+    c3.metric("Média Dias Local Atual", f"{media_dias_local_contas:.1f} dias" if media_dias_local_contas is not None else "—")
+    c4.metric("Média Dias Total", f"{media_dias_total_contas:.1f} dias" if media_dias_total_contas is not None else "—")
+
     st.dataframe(df_exibir, use_container_width=True, hide_index=True)
 
     st.divider()
@@ -760,13 +830,21 @@ with aba_historico:
         valor_abertas_mais_10 = abertas_ativas.loc[mask_abertas_mais_10, "valor"].sum() if qtd_abertas_mais_10 > 0 else 0.0
         pct_abertas_mais_10 = (qtd_abertas_mais_10 / qtd_abertas_ativas * 100.0) if qtd_abertas_ativas > 0 else 0.0
 
-        media_dias_fin = fin_filtrada["dias_no_setor"].mean() if not fin_filtrada.empty else None
-        mediana_dias_fin = fin_filtrada["dias_no_setor"].median() if not fin_filtrada.empty else None
+        # Médias e medianas: Dias Local Atual e Dias Total
+        media_local_abertas = media_valida(abertas_ativas["dias_local_atual"]) if not abertas_ativas.empty else None
+        mediana_local_abertas = mediana_valida(abertas_ativas["dias_local_atual"]) if not abertas_ativas.empty else None
 
-        media_dias_abertas = abertas_ativas["dias"].mean() if not abertas_ativas.empty else None
-        mediana_dias_abertas = abertas_ativas["dias"].median() if not abertas_ativas.empty else None
+        media_total_abertas = media_valida(abertas_ativas["dias_total"]) if not abertas_ativas.empty else None
+        mediana_total_abertas = mediana_valida(abertas_ativas["dias_total"]) if not abertas_ativas.empty else None
 
-        media_geral_area = ultimas_filtradas["dias"].mean() if not ultimas_filtradas.empty else None
+        media_local_fin = media_valida(fin_filtrada["dias_local_atual"]) if not fin_filtrada.empty else None
+        mediana_local_fin = mediana_valida(fin_filtrada["dias_local_atual"]) if not fin_filtrada.empty else None
+
+        media_total_fin = media_valida(fin_filtrada["dias_total"]) if not fin_filtrada.empty else None
+        mediana_total_fin = mediana_valida(fin_filtrada["dias_total"]) if not fin_filtrada.empty else None
+
+        media_local_geral = media_valida(ultimas_filtradas["dias_local_atual"]) if not ultimas_filtradas.empty else None
+        media_total_geral = media_valida(ultimas_filtradas["dias_total"]) if not ultimas_filtradas.empty else None
 
         ticket_medio_aberto = (valor_aberto_ativo / qtd_abertas_ativas) if qtd_abertas_ativas > 0 else None
         ticket_medio_fin = (valor_finalizado / qtd_finalizadas) if qtd_finalizadas > 0 else None
@@ -795,24 +873,42 @@ with aba_historico:
             delta_color="inverse",
         )
 
-        # Linha 2: Tempo de Permanência (Média + Mediana) e Ticket Médio
+        # Linha 2: Dias Local Atual e Dias Total (Em Aberto vs. Finalizadas)
         k5, k6, k7, k8 = st.columns(4)
         k5.metric(
-            "Média de Tempo (Finalizadas)",
-            f"{media_dias_fin:.1f} dias" if media_dias_fin is not None else "—",
-            f"Mediana: {mediana_dias_fin:.1f} dias" if mediana_dias_fin is not None else "Sem finalizações no filtro",
+            "Média Dias Local Atual (Em Aberto)",
+            f"{media_local_abertas:.1f} dias" if media_local_abertas is not None else "—",
+            f"Mediana: {mediana_local_abertas:.1f} dias" if mediana_local_abertas is not None else "Sem contas em aberto",
         )
         k6.metric(
-            "Média de Tempo (Em Aberto)",
-            f"{media_dias_abertas:.1f} dias" if media_dias_abertas is not None else "—",
-            f"Mediana: {mediana_dias_abertas:.1f} dias" if mediana_dias_abertas is not None else "Sem contas em aberto",
+            "Média Dias Total (Em Aberto)",
+            f"{media_total_abertas:.1f} dias" if media_total_abertas is not None else "—",
+            f"Mediana: {mediana_total_abertas:.1f} dias" if mediana_total_abertas is not None else "Sem dados de Dias Total",
         )
         k7.metric(
-            "Média de Tempo (Geral)",
-            f"{media_geral_area:.1f} dias" if media_geral_area is not None else "—",
-            f"{len(ultimas_filtradas):,} contas rastreadas".replace(",", "."),
+            "Média Dias Local Atual (Finalizadas)",
+            f"{media_local_fin:.1f} dias" if media_local_fin is not None else "—",
+            f"Mediana: {mediana_local_fin:.1f} dias" if mediana_local_fin is not None else "Sem finalizações no filtro",
         )
         k8.metric(
+            "Média Dias Total (Finalizadas)",
+            f"{media_total_fin:.1f} dias" if media_total_fin is not None else "—",
+            f"Mediana: {mediana_total_fin:.1f} dias" if mediana_total_fin is not None else "Sem dados de Dias Total",
+        )
+
+        # Linha 3: Médias Gerais e Ticket Médio
+        k9, k10, k11 = st.columns(3)
+        k9.metric(
+            "Média Dias Local Atual (Geral)",
+            f"{media_local_geral:.1f} dias" if media_local_geral is not None else "—",
+            f"{len(ultimas_filtradas):,} contas rastreadas".replace(",", "."),
+        )
+        k10.metric(
+            "Média Dias Total (Geral)",
+            f"{media_total_geral:.1f} dias" if media_total_geral is not None else "—",
+            f"{len(ultimas_filtradas):,} contas rastreadas".replace(",", "."),
+        )
+        k11.metric(
             "Ticket Médio (Em Aberto)",
             formatar_brl(ticket_medio_aberto) if ticket_medio_aberto is not None else "—",
             f"Finalizadas: {formatar_brl(ticket_medio_fin)}" if ticket_medio_fin is not None else "Finalizadas: —",
@@ -828,12 +924,14 @@ with aba_historico:
                 ultimas_filtradas.groupby("colaborador", as_index=False)
                 .agg(
                     Qtd_Contas=("conta_id", "count"),
-                    Media_Dias=("dias", "mean"),
+                    Media_Dias_Local=("dias_local_atual", "mean"),
+                    Media_Dias_Total=("dias_total", "mean"),
                 )
                 .sort_values(by="Qtd_Contas", ascending=False)
                 .reset_index(drop=True)
             )
-            ranking["Media_Dias"] = pd.to_numeric(ranking["Media_Dias"], errors="coerce").round(1)
+            ranking["Media_Dias_Local"] = pd.to_numeric(ranking["Media_Dias_Local"], errors="coerce").round(1)
+            ranking["Media_Dias_Total"] = pd.to_numeric(ranking["Media_Dias_Total"], errors="coerce").round(1)
             ranking["Posição"] = ranking.index + 1
 
             fig_rank = px.bar(
@@ -841,14 +939,25 @@ with aba_historico:
                 x="colaborador",
                 y="Qtd_Contas",
                 text="Qtd_Contas",
-                hover_data=["Media_Dias"],
-                labels={"colaborador": "Colaborador", "Qtd_Contas": "Quantidade de Contas", "Media_Dias": "Média de Dias"},
+                hover_data=["Media_Dias_Local", "Media_Dias_Total"],
+                labels={
+                    "colaborador": "Colaborador",
+                    "Qtd_Contas": "Quantidade de Contas",
+                    "Media_Dias_Local": "Média Dias Local Atual",
+                    "Media_Dias_Total": "Média Dias Total",
+                },
             )
             fig_rank.update_traces(textposition="outside")
             st.plotly_chart(fig_rank, use_container_width=True)
 
-            ranking_exibir = ranking[["Posição", "colaborador", "Qtd_Contas", "Media_Dias"]].copy()
-            ranking_exibir.columns = ["Posição", "Colaborador", "Qtd. de Contas", "Média de Dias no Setor"]
+            ranking_exibir = ranking[["Posição", "colaborador", "Qtd_Contas", "Media_Dias_Local", "Media_Dias_Total"]].copy()
+            ranking_exibir.columns = [
+                "Posição",
+                "Colaborador",
+                "Qtd. de Contas",
+                "Média Dias Local Atual",
+                "Média Dias Total",
+            ]
             st.dataframe(ranking_exibir, use_container_width=True, hide_index=True)
 
         st.divider()
@@ -868,16 +977,20 @@ with aba_historico:
                 "ano_mes_hosp",
                 "colaborador",
                 "qtd_contas",
-                "media_dias",
-                "media_dias_fechadas",
+                "media_dias_local",
+                "media_dias_total",
+                "media_dias_local_fechadas",
+                "media_dias_total_fechadas",
                 "qtd_finalizadas",
             ]].copy()
             fechada_exibir.columns = [
                 "Mês (AAAA-MM)",
                 "Colaborador",
                 "Soma Qtd. de Contas",
-                "Média de Dias",
-                "Média de Dias (Contas Fechadas)",
+                "Média Dias Local Atual",
+                "Média Dias Total",
+                "Média Dias Local (Fechadas)",
+                "Média Dias Total (Fechadas)",
                 "Contas Fechadas",
             ]
             st.dataframe(fechada_exibir, use_container_width=True, hide_index=True)
