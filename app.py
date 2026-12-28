@@ -1,3 +1,4 @@
+import html
 import io
 import os
 import smtplib
@@ -17,15 +18,14 @@ ABA_EMAILS = "emails" # Aba com Coluna A = Colaborador, Coluna B = E-mail
 ARQUIVO_HISTORICO = "historico_contas.csv"
 TZ_BR = ZoneInfo("America/Sao_Paulo")
 
-# --- CONFIGURAÇÕES FUTURAS DO E-MAIL (PREENCHER DEPOIS) ---
-EMAIL_REMETENTE = "seu.email@empresa.com.br"
+# --- CONFIGURAÇÕES DO E-MAIL ---
 ASSUNTO_PADRAO = "Controle de Contas - {colaborador} ({data})"
 MENSAGEM_PADRAO = (
     "Olá, {colaborador}.\n\n"
-    "Segue em anexo a relação das suas contas para acompanhamento ({qtd} contas).\n\n"
+    "Segue abaixo a relação completa das suas contas para acompanhamento ({qtd} contas), "
+    "também enviada em anexo.\n\n"
     "Atenciosamente,\nEquipe de Controle"
 )
-MODO_SIMULACAO = True  # Mude para False quando configurar o SMTP no Streamlit Secrets
 
 
 def limpar_valor(serie):
@@ -488,42 +488,81 @@ def gerar_anexo_excel(df_filtrado):
     return buffer.getvalue()
 
 
-def enviar_email(colaborador, email_destino, df_contas_colab):
-    data_hoje = datetime.now(TZ_BR).strftime("%d/%m/%Y")
+def gerar_corpo_html(colaborador, qtd, df_contas_colab):
+    texto_escapado = html.escape(MENSAGEM_PADRAO.format(colaborador=colaborador, qtd=qtd)).replace("\n", "<br>")
+    ths = "".join(
+        f"<th style='border:1px solid #ccc;padding:6px 8px;background:#f2f4f8;text-align:left;white-space:nowrap;'>{html.escape(str(c))}</th>"
+        for c in df_contas_colab.columns
+    )
+    linhas_html = []
+    for _, row in df_contas_colab.iterrows():
+        tds = "".join(
+            f"<td style='border:1px solid #ccc;padding:5px 8px;white-space:nowrap;'>{html.escape('' if pd.isna(v) else str(v))}</td>"
+            for v in row
+        )
+        linhas_html.append(f"<tr>{tds}</tr>")
+    tbody = "".join(linhas_html)
+    return (
+        f"<div style='font-family:Arial,sans-serif;font-size:13px;color:#222;'>"
+        f"<p>{texto_escapado}</p>"
+        f"<table style='border-collapse:collapse;width:100%;font-size:12px;'>"
+        f"<thead><tr>{ths}</tr></thead>"
+        f"<tbody>{tbody}</tbody>"
+        f"</table>"
+        f"</div>"
+    )
+
+
+def obter_secret_seguro(chave, padrao=""):
+    try:
+        return str(st.secrets.get(chave, padrao) or padrao)
+    except Exception:
+        return padrao
+
+
+def montar_mensagem_email(remetente, destinatario, colaborador, df_contas_colab):
+    agora = datetime.now(TZ_BR)
+    data_hoje = agora.strftime("%d/%m/%Y")
     qtd = len(df_contas_colab)
 
     assunto = ASSUNTO_PADRAO.format(colaborador=colaborador, data=data_hoje)
-    corpo = MENSAGEM_PADRAO.format(colaborador=colaborador, qtd=qtd, data=data_hoje)
+    corpo_texto = MENSAGEM_PADRAO.format(colaborador=colaborador, qtd=qtd, data=data_hoje)
+    corpo_html = gerar_corpo_html(colaborador, qtd, df_contas_colab)
     anexo_bytes = gerar_anexo_excel(df_contas_colab)
-    nome_arquivo = f"Contas_{colaborador.replace(' ', '_')}_{datetime.now(TZ_BR).strftime('%Y%m%d')}.xlsx"
+    nome_anexo = f"Contas_{colaborador.replace(' ', '_')}_{agora.strftime('%Y%m%d')}.xlsx"
 
     msg = EmailMessage()
+    msg["From"] = remetente
+    msg["To"] = destinatario
     msg["Subject"] = assunto
-    msg["From"] = EMAIL_REMETENTE
-    msg["To"] = email_destino
-    msg.set_content(corpo)
+    msg.set_content(corpo_texto)
+    msg.add_alternative(corpo_html, subtype="html")
     msg.add_attachment(
         anexo_bytes,
         maintype="application",
         subtype="vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        filename=nome_arquivo,
+        filename=nome_anexo,
     )
-
-    if MODO_SIMULACAO:
-        return True, f"[Simulação] Pronto para enviar '{nome_arquivo}' ({qtd} contas) para {email_destino}"
-
-    try:
-        with smtplib.SMTP(st.secrets["SMTP_SERVER"], int(st.secrets["SMTP_PORT"])) as server:
-            server.starttls()
-            server.login(st.secrets["SMTP_USER"], st.secrets["SMTP_PASSWORD"])
-            server.send_message(msg)
-        return True, f"Enviado para {email_destino} ({qtd} contas)"
-    except Exception as e:
-        return False, f"Erro ao enviar para {email_destino}: {e}"
+    return msg, nome_anexo
 
 
-def validar_e_preparar_envio(colabs_selecionados, base_df, df_orig, emails_map, so_mais_10, simulacao):
+def enviar_emails_automaticamente(
+    colabs_selecionados,
+    base_df,
+    df_orig,
+    emails_map,
+    so_mais_10,
+    remetente,
+    smtp_server,
+    smtp_port,
+    smtp_user,
+    smtp_password,
+    usar_ssl,
+    simulacao,
+):
     resultados = []
+    mensagens_para_enviar = []
+
     for colab in colabs_selecionados:
         mask_colab = base_df["colaborador"] == colab
         if so_mais_10:
@@ -531,17 +570,57 @@ def validar_e_preparar_envio(colabs_selecionados, base_df, df_orig, emails_map, 
 
         df_colab = df_orig[mask_colab]
         if df_colab.empty:
-            resultados.append((colab, "Sem contas para enviar com o filtro atual", "ignorado"))
+            resultados.append((colab, "Sem contas para enviar com o filtro atual.", "ignorado"))
             continue
 
-        email_dest = emails_map.get(colab.upper())
-        if not email_dest and not simulacao:
-            resultados.append((colab, "Envio bloqueado: e-mail não cadastrado na aba 'emails'", "bloqueado"))
+        email_dest = emails_map.get(colab.upper(), "").strip()
+        if not email_dest or "@" not in email_dest:
+            resultados.append((colab, "Envio bloqueado: e-mail não cadastrado na aba 'emails'.", "bloqueado"))
             continue
 
-        destino_efetivo = email_dest or "sem_email_cadastrado@pendente.com"
-        ok, detalhe = enviar_email(colab, destino_efetivo, df_colab)
-        resultados.append((colab, detalhe, "ok" if ok else "erro"))
+        msg, nome_anexo = montar_mensagem_email(remetente, email_dest, colab, df_colab)
+        mensagens_para_enviar.append((colab, email_dest, len(df_colab), nome_anexo, msg))
+
+    if not mensagens_para_enviar:
+        return resultados
+
+    if simulacao:
+        for colab, email_dest, qtd, nome_anexo, _ in mensagens_para_enviar:
+            resultados.append((
+                colab,
+                f"[Simulação] De: {remetente} -> Para: {email_dest} | {qtd} contas | corpo HTML + anexo '{nome_anexo}'",
+                "ok",
+            ))
+        return resultados
+
+    try:
+        porta = int(smtp_port)
+        if usar_ssl:
+            server = smtplib.SMTP_SSL(smtp_server, porta, timeout=30)
+        else:
+            server = smtplib.SMTP(smtp_server, porta, timeout=30)
+            server.ehlo()
+            server.starttls()
+            server.ehlo()
+
+        with server:
+            if smtp_user and smtp_password:
+                server.login(smtp_user, smtp_password)
+
+            for colab, email_dest, qtd, nome_anexo, msg in mensagens_para_enviar:
+                try:
+                    server.send_message(msg)
+                    resultados.append((
+                        colab,
+                        f"Enviado de {remetente} para {email_dest} ({qtd} contas + '{nome_anexo}')",
+                        "ok",
+                    ))
+                except Exception as exc:
+                    resultados.append((colab, f"Erro ao enviar para {email_dest}: {exc}", "erro"))
+    except Exception as exc:
+        for colab, email_dest, _, _, _ in mensagens_para_enviar:
+            resultados.append((colab, f"Falha na conexão SMTP ({smtp_server}:{smtp_port}) para {email_dest}: {exc}", "erro"))
+
     return resultados
 
 
@@ -705,7 +784,7 @@ with aba_contas:
 
     st.divider()
 
-    st.subheader("Enviar E-mail para Colaboradores")
+    st.subheader("Enviar E-mails Automaticamente para Colaboradores")
 
     base_envio = base[mask_padrao_contas]
     df_orig_envio = df_original[mask_padrao_contas]
@@ -719,6 +798,51 @@ with aba_contas:
             "Quando você criá-la (Coluna A = Nome do Colaborador, Coluna B = E-mail), "
             "o app fará o vínculo automaticamente."
         )
+
+    col_rem1, col_rem2, col_rem3 = st.columns([3, 2, 1])
+    with col_rem1:
+        email_remetente_input = st.text_input(
+            "Seu e-mail remetente (preencha na hora)",
+            value=obter_secret_seguro("SMTP_USER", ""),
+            placeholder="nome@empresa.com.br",
+            key="email_remetente_manual",
+        )
+    with col_rem2:
+        smtp_server_input = st.text_input(
+            "Servidor SMTP",
+            value=obter_secret_seguro("SMTP_SERVER", "smtp.office365.com"),
+            key="smtp_server_manual",
+        )
+    with col_rem3:
+        smtp_port_input = st.text_input(
+            "Porta",
+            value=obter_secret_seguro("SMTP_PORT", "587"),
+            key="smtp_port_manual",
+        )
+
+    col_auth1, col_auth2, col_auth3 = st.columns([2, 2, 1])
+    with col_auth1:
+        smtp_user_input = st.text_input(
+            "Usuário de autenticação SMTP",
+            value=email_remetente_input,
+            placeholder="Deixe igual ao remetente",
+            key="smtp_user_manual",
+        )
+    with col_auth2:
+        smtp_password_input = st.text_input(
+            "Senha / Senha de aplicativo",
+            value=obter_secret_seguro("SMTP_PASSWORD", ""),
+            type="password",
+            key="smtp_password_manual",
+        )
+    with col_auth3:
+        usar_ssl_input = st.checkbox("SSL (465)", value=False, key="smtp_ssl_manual")
+
+    modo_simulacao_envio = st.checkbox(
+        "Modo simulação (não dispara e-mails reais)",
+        value=True,
+        key="modo_simulacao_envio",
+    )
 
     selecionar_todos = st.checkbox("Selecionar todos os colaboradores", value=False, key="contas_sel_todos")
 
@@ -742,11 +866,29 @@ with aba_contas:
     )
 
     if somente_mais_10:
-        st.caption("Aviso: o filtro **Somente contas +10 dias** está ativo — os anexos conterão apenas contas +10 dias.")
+        st.caption("Aviso: o filtro **Somente contas +10 dias** está ativo — o corpo e o anexo conterão apenas contas +10 dias.")
 
-    if st.button("Enviar E-mail", type="primary", disabled=(len(colabs_envio) == 0)):
-        resultados = validar_e_preparar_envio(
-            colabs_envio, base_envio, df_orig_envio, mapa_emails, somente_mais_10, MODO_SIMULACAO
+    remetente_limpo = email_remetente_input.strip()
+    remetente_valido = "@" in remetente_limpo
+
+    if st.button(
+        "Enviar E-mails Automaticamente",
+        type="primary",
+        disabled=(len(colabs_envio) == 0 or not remetente_valido),
+    ):
+        resultados = enviar_emails_automaticamente(
+            colabs_selecionados=colabs_envio,
+            base_df=base_envio,
+            df_orig=df_orig_envio,
+            emails_map=mapa_emails,
+            so_mais_10=somente_mais_10,
+            remetente=remetente_limpo,
+            smtp_server=smtp_server_input.strip(),
+            smtp_port=smtp_port_input.strip(),
+            smtp_user=smtp_user_input.strip(),
+            smtp_password=smtp_password_input,
+            usar_ssl=usar_ssl_input,
+            simulacao=modo_simulacao_envio,
         )
 
         for colab, detalhe, status in resultados:
@@ -946,57 +1088,3 @@ with aba_historico:
                     "Media_Dias_Local": "Média Dias Local Atual",
                     "Media_Dias_Total": "Média Dias Total",
                 },
-            )
-            fig_rank.update_traces(textposition="outside")
-            st.plotly_chart(fig_rank, use_container_width=True)
-
-            ranking_exibir = ranking[["Posição", "colaborador", "Qtd_Contas", "Media_Dias_Local", "Media_Dias_Total"]].copy()
-            ranking_exibir.columns = [
-                "Posição",
-                "Colaborador",
-                "Qtd. de Contas",
-                "Média Dias Local Atual",
-                "Média Dias Total",
-            ]
-            st.dataframe(ranking_exibir, use_container_width=True, hide_index=True)
-
-        st.divider()
-
-        # --- VISÃO FECHADA (POR MÊS E COLABORADOR) ---
-        st.subheader("Visão Fechada — Contas e Média de Dias por Mês e Colaborador")
-        fechada_filtrada = fechada_hist.copy()
-        if mes_sel:
-            fechada_filtrada = fechada_filtrada[fechada_filtrada["ano_mes_hosp"].isin(mes_sel)]
-        if colab_hist_sel:
-            fechada_filtrada = fechada_filtrada[fechada_filtrada["colaborador"].isin(colab_hist_sel)]
-
-        if fechada_filtrada.empty:
-            st.info("Nenhum dado na visão fechada para os filtros selecionados.")
-        else:
-            fechada_exibir = fechada_filtrada[[
-                "ano_mes_hosp",
-                "colaborador",
-                "qtd_contas",
-                "media_dias_local",
-                "media_dias_total",
-                "media_dias_local_fechadas",
-                "media_dias_total_fechadas",
-                "qtd_finalizadas",
-            ]].copy()
-            fechada_exibir.columns = [
-                "Mês (AAAA-MM)",
-                "Colaborador",
-                "Soma Qtd. de Contas",
-                "Média Dias Local Atual",
-                "Média Dias Total",
-                "Média Dias Local (Fechadas)",
-                "Média Dias Total (Fechadas)",
-                "Contas Fechadas",
-            ]
-            st.dataframe(fechada_exibir, use_container_width=True, hide_index=True)
-
-        st.divider()
-
-        # --- VISÃO ABERTA (SEQUENCIAL) ---
-        st.subheader("Visão Aberta — Dados Sequenciais")
-        st.dataframe(aberta_filtrada, use_container_width=True, hide_index=True)
