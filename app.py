@@ -1,9 +1,8 @@
-import html
 import io
 import os
-import smtplib
+import zipfile
 from datetime import datetime
-from email.message import EmailMessage
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -19,12 +18,10 @@ ARQUIVO_HISTORICO = "historico_contas.csv"
 ARQUIVO_LOG_EMAILS = "log_envios_email.csv"
 TZ_BR = ZoneInfo("America/Sao_Paulo")
 
-# --- CONFIGURAÇÕES DO E-MAIL ---
 ASSUNTO_PADRAO = "Controle de Contas - {colaborador} ({data})"
 MENSAGEM_PADRAO = (
     "Olá, {colaborador}.\n\n"
-    "Segue abaixo a relação completa das suas contas para acompanhamento ({qtd} contas), "
-    "também enviada em anexo.\n\n"
+    "Segue em anexo a relação das suas contas para acompanhamento ({qtd} contas).\n\n"
     "Atenciosamente,\nEquipe de Controle"
 )
 
@@ -372,11 +369,6 @@ def carregar_historico_raw():
 
 
 def registrar_snapshot_historico(base_df, momento=None, forcar=False):
-    """
-    Salva um snapshot diário (idealmente por volta das 23h) com os dados atuais do app.
-    Evita duplicar snapshot do mesmo dia a menos que forcar=True.
-    Mantém cada conta_id única na visão aberta substituindo pela mais recente.
-    """
     agora = momento or datetime.now(TZ_BR)
     data_str = agora.strftime("%Y-%m-%d")
     snapshot_id = agora.strftime("%Y-%m-%d %H:%M:%S")
@@ -426,33 +418,16 @@ def registrar_snapshot_historico(base_df, momento=None, forcar=False):
 
 
 def processar_historico_e_finalizacoes(df_hist):
-    """
-    - Mantém visão aberta sequencial sem duplicar conta_id (sempre o registro mais recente).
-    - Calcula as médias de Dias Local Atual e Dias Total (geral e contas fechadas).
-    """
     if df_hist.empty:
         aberta = df_hist.copy()
         fechada = pd.DataFrame(columns=[
-            "ano_mes_hosp",
-            "colaborador",
-            "qtd_contas",
-            "media_dias_local",
-            "media_dias_total",
-            "media_dias_local_fechadas",
-            "media_dias_total_fechadas",
+            "ano_mes_hosp", "colaborador", "qtd_contas", "media_dias_local",
+            "media_dias_total", "media_dias_local_fechadas", "media_dias_total_fechadas",
             "qtd_finalizadas",
         ])
         finalizadas = pd.DataFrame(columns=[
-            "conta_id",
-            "colaborador",
-            "local",
-            "ano_mes_hosp",
-            "dia_hosp",
-            "dt_ini_hosp",
-            "data_finalizacao",
-            "dias_local_atual",
-            "dias_total",
-            "valor",
+            "conta_id", "colaborador", "local", "ano_mes_hosp", "dia_hosp",
+            "dt_ini_hosp", "data_finalizacao", "dias_local_atual", "dias_total", "valor",
         ])
         return aberta, fechada, finalizadas
 
@@ -464,17 +439,14 @@ def processar_historico_e_finalizacoes(df_hist):
     )
 
     ultimas_por_conta = aberta.copy()
-
     snapshots = sorted(aberta["snapshot_id"].unique().tolist())
     registros_finalizados = []
 
     for i in range(1, len(snapshots)):
         snap_ant = snapshots[i - 1]
         snap_atual = snapshots[i]
-
         df_ant = aberta[aberta["snapshot_id"] == snap_ant]
         df_atual = aberta[aberta["snapshot_id"] == snap_atual]
-
         ids_atuais = set(df_atual["conta_id"].unique())
         sumiram = df_ant[~df_ant["conta_id"].isin(ids_atuais)]
 
@@ -521,10 +493,8 @@ def processar_historico_e_finalizacoes(df_hist):
         fechada["media_dias_total_fechadas"] = pd.NA
         fechada["qtd_finalizadas"] = 0
 
-    fechada["media_dias_local"] = pd.to_numeric(fechada["media_dias_local"], errors="coerce").round(1)
-    fechada["media_dias_total"] = pd.to_numeric(fechada["media_dias_total"], errors="coerce").round(1)
-    fechada["media_dias_local_fechadas"] = pd.to_numeric(fechada["media_dias_local_fechadas"], errors="coerce").round(1)
-    fechada["media_dias_total_fechadas"] = pd.to_numeric(fechada["media_dias_total_fechadas"], errors="coerce").round(1)
+    for col in ("media_dias_local", "media_dias_total", "media_dias_local_fechadas", "media_dias_total_fechadas"):
+        fechada[col] = pd.to_numeric(fechada[col], errors="coerce").round(1)
     fechada["qtd_finalizadas"] = fechada["qtd_finalizadas"].fillna(0).astype(int)
     fechada = fechada.sort_values(["ano_mes_hosp", "qtd_contas"], ascending=[False, False]).reset_index(drop=True)
 
@@ -538,145 +508,19 @@ def gerar_anexo_excel(df_filtrado):
     return buffer.getvalue()
 
 
-def gerar_corpo_html(colaborador, qtd, df_contas_colab):
-    texto_escapado = html.escape(MENSAGEM_PADRAO.format(colaborador=colaborador, qtd=qtd)).replace("\n", "<br>")
-    ths = "".join(
-        f"<th style='border:1px solid #ccc;padding:6px 8px;background:#f2f4f8;text-align:left;white-space:nowrap;'>{html.escape(str(c))}</th>"
-        for c in df_contas_colab.columns
-    )
-    linhas_html = []
-    for _, row in df_contas_colab.iterrows():
-        tds = "".join(
-            f"<td style='border:1px solid #ccc;padding:5px 8px;white-space:nowrap;'>{html.escape('' if pd.isna(v) else str(v))}</td>"
-            for v in row
-        )
-        linhas_html.append(f"<tr>{tds}</tr>")
-    return (
-        "<div style='font-family:Arial,sans-serif;font-size:13px;color:#222;'>"
-        f"<p>{texto_escapado}</p>"
-        "<table style='border-collapse:collapse;width:100%;font-size:12px;'>"
-        f"<thead><tr>{ths}</tr></thead>"
-        f"<tbody>{''.join(linhas_html)}</tbody>"
-        "</table></div>"
-    )
-
-
-def obter_secret_seguro(chave, padrao=""):
-    try:
-        return str(st.secrets.get(chave, padrao) or padrao)
-    except Exception:
-        return padrao
-
-
-def montar_mensagem_email(remetente, destinatario, colaborador, df_contas_colab):
-    agora = datetime.now(TZ_BR)
-    data_hoje = agora.strftime("%d/%m/%Y")
-    qtd = len(df_contas_colab)
-
-    assunto = ASSUNTO_PADRAO.format(colaborador=colaborador, data=data_hoje)
-    corpo_texto = MENSAGEM_PADRAO.format(colaborador=colaborador, qtd=qtd, data=data_hoje)
-    corpo_html = gerar_corpo_html(colaborador, qtd, df_contas_colab)
-    anexo_bytes = gerar_anexo_excel(df_contas_colab)
-    nome_anexo = f"Contas_{colaborador.replace(' ', '_')}_{agora.strftime('%Y%m%d')}.xlsx"
-
-    msg = EmailMessage()
-    msg["From"] = remetente
-    msg["To"] = destinatario
-    msg["Subject"] = assunto
-    msg.set_content(corpo_texto)
-    msg.add_alternative(corpo_html, subtype="html")
-    msg.add_attachment(
-        anexo_bytes,
-        maintype="application",
-        subtype="vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        filename=nome_anexo,
-    )
-    return msg, nome_anexo
-
-
-def enviar_emails_automaticamente(
-    colabs_selecionados,
-    base_df,
-    df_orig,
-    emails_map,
-    so_mais_10,
-    remetente,
-    smtp_server,
-    smtp_port,
-    smtp_user,
-    smtp_password,
-    usar_ssl,
-    simulacao,
-):
-    resultados = []
-    mensagens_para_enviar = []
-    enviou_algum_real = False
-
-    for colab in colabs_selecionados:
-        mask_colab = base_df["colaborador"] == colab
-        if so_mais_10:
-            mask_colab &= base_df["dias"] > 10
-
-        df_colab = df_orig[mask_colab].drop(columns=["Data Envio Email"], errors="ignore")
-        ids_colab = base_df.loc[mask_colab, "conta_id"].astype(str).tolist()
-
-        if df_colab.empty:
-            resultados.append((colab, "Sem contas para enviar com o filtro atual.", "ignorado"))
-            continue
-
-        email_dest = emails_map.get(colab.upper(), "").strip()
-        if not email_dest or "@" not in email_dest:
-            resultados.append((colab, "Envio bloqueado: e-mail não cadastrado na aba 'emails'.", "bloqueado"))
-            continue
-
-        msg, nome_anexo = montar_mensagem_email(remetente, email_dest, colab, df_colab)
-        mensagens_para_enviar.append((colab, email_dest, len(df_colab), nome_anexo, msg, ids_colab))
-
-    if not mensagens_para_enviar:
-        return resultados, False
-
-    if simulacao:
-        for colab, email_dest, qtd, nome_anexo, _, _ in mensagens_para_enviar:
-            resultados.append((
-                colab,
-                f"[Simulação] De: {remetente} -> Para: {email_dest} | {qtd} contas | corpo HTML + anexo '{nome_anexo}' (não grava Data Envio Email)",
-                "ok",
-            ))
-        return resultados, False
-
-    try:
-        porta = int(smtp_port)
-        if usar_ssl:
-            server = smtplib.SMTP_SSL(smtp_server, porta, timeout=30)
-        else:
-            server = smtplib.SMTP(smtp_server, porta, timeout=30)
-            server.ehlo()
-            server.starttls()
-            server.ehlo()
-
-        with server:
-            usuario_login = smtp_user.strip() or remetente
-            if usuario_login and smtp_password:
-                server.login(usuario_login, smtp_password)
-
-            for colab, email_dest, qtd, nome_anexo, msg, ids_colab in mensagens_para_enviar:
-                try:
-                    server.send_message(msg)
-                    data_envio_str = datetime.now(TZ_BR).strftime("%d/%m/%Y %H:%M")
-                    registrar_envios_email(ids_colab, remetente, email_dest, data_envio_str)
-                    enviou_algum_real = True
-                    resultados.append((
-                        colab,
-                        f"Enviado de {remetente} para {email_dest} ({qtd} contas + '{nome_anexo}') em {data_envio_str}",
-                        "ok",
-                    ))
-                except Exception as exc:
-                    resultados.append((colab, f"Erro ao enviar para {email_dest}: {exc}", "erro"))
-    except Exception as exc:
-        for colab, email_dest, _, _, _, _ in mensagens_para_enviar:
-            resultados.append((colab, f"Falha na conexão SMTP ({smtp_server}:{smtp_port}) para {email_dest}: {exc}", "erro"))
-
-    return resultados, enviou_algum_real
+def gerar_zip_colaboradores(colabs_selecionados, base_df, df_orig, so_mais_10, data_arq_str):
+    buf_zip = io.BytesIO()
+    with zipfile.ZipFile(buf_zip, "w", zipfile.ZIP_DEFLATED) as zf:
+        for colab in colabs_selecionados:
+            mask_colab = base_df["colaborador"] == colab
+            if so_mais_10:
+                mask_colab &= base_df["dias"] > 10
+            df_colab = df_orig[mask_colab].drop(columns=["Data Envio Email"], errors="ignore")
+            if df_colab.empty:
+                continue
+            nome_arq = f"Contas_{colab.replace(' ', '_')}_{data_arq_str}.xlsx"
+            zf.writestr(nome_arq, gerar_anexo_excel(df_colab))
+    return buf_zip.getvalue()
 
 
 # --- CABEÇALHO ---
@@ -692,7 +536,7 @@ with col_btn:
 
 df_original_raw, base_raw = carregar_dados()
 
-# Aplica a coluna "Data Envio Email" e o status "Email Enviado" fora do cache para refletir envios imediatamente
+# Coluna "Data Envio Email" e status "Email Enviado" fora do cache para atualizar na hora
 mapa_log_envios = carregar_log_envios()
 base = base_raw.copy()
 df_original = df_original_raw.copy()
@@ -701,13 +545,11 @@ base["data_envio_email"] = datas_envio_serie
 base["email_enviado"] = datas_envio_serie.apply(lambda x: "Sim" if str(x).strip() else "Não")
 df_original["Data Envio Email"] = datas_envio_serie.values
 
-# Captura automática na janela das 23h (23:00 às 23:59) antes da atualização diária seguinte
 if agora_br.hour == 23:
     registrar_snapshot_historico(base, agora_br, forcar=False)
 
 mapa_emails = carregar_emails()
 
-# --- ABAS PRINCIPAIS ---
 aba_dashboard, aba_contas, aba_historico = st.tabs([
     "Dashboard Geral",
     "Todas as Contas & Envios",
@@ -761,10 +603,7 @@ with aba_dashboard:
                 .sort_values(by="Qtd", ascending=False)
             )
             fig_total = px.bar(
-                resumo_total,
-                x="colaborador",
-                y="Qtd",
-                text="Qtd",
+                resumo_total, x="colaborador", y="Qtd", text="Qtd",
                 hover_data={"Valor": ":,.2f"},
                 labels={"colaborador": "Colaborador", "Qtd": "Quantidade"},
             )
@@ -787,10 +626,7 @@ with aba_dashboard:
                 .sort_values(by="Qtd", ascending=False)
             )
             fig_devolu = px.bar(
-                resumo_devolu,
-                x="colaborador",
-                y="Qtd",
-                text="Qtd",
+                resumo_devolu, x="colaborador", y="Qtd", text="Qtd",
                 color_discrete_sequence=["#EF553B"],
                 hover_data={"Valor": ":,.2f"},
                 labels={"colaborador": "Colaborador", "Qtd": "Devoluções"},
@@ -862,7 +698,7 @@ with aba_contas:
 
     st.divider()
 
-    st.subheader("Enviar E-mail para Colaboradores")
+    st.subheader("Preparar E-mail por Colaborador (1 por pessoa)")
 
     base_envio = base[mask_base_aba]
     df_orig_envio = df_original[mask_base_aba]
@@ -872,114 +708,101 @@ with aba_contas:
 
     if not mapa_emails:
         st.info(
-            "A aba **'emails'** ainda não foi encontrada na planilha `Pasta1.xlsm` ou não tem e-mails válidos preenchidos. "
-            "Quando você criá-la (Coluna A = Nome do Colaborador, Coluna B = E-mail), "
-            "o app fará o vínculo automaticamente."
+            "A aba **'emails'** ainda não foi encontrada na planilha `Pasta1.xlsm` ou não tem e-mails válidos preenchidos."
         )
 
-    col_rem1, col_rem2, col_rem3 = st.columns([3, 2, 1])
-    with col_rem1:
-        email_remetente_input = st.text_input(
-            "Seu e-mail remetente (qualquer usuário preenche aqui)",
-            value="",
-            placeholder="seu.nome@hospital.com.br",
-            key="email_remetente_manual",
-        )
-    with col_rem2:
-        smtp_server_input = st.text_input(
-            "Servidor SMTP",
-            value=obter_secret_seguro("SMTP_SERVER", "smtp.office365.com"),
-            key="smtp_server_manual",
-        )
-    with col_rem3:
-        smtp_port_input = st.text_input(
-            "Porta",
-            value=obter_secret_seguro("SMTP_PORT", "587"),
-            key="smtp_port_manual",
-        )
-
-    col_auth1, col_auth2, col_auth3 = st.columns([2, 2, 1])
-    with col_auth1:
-        smtp_user_input = st.text_input(
-            "Usuário SMTP (opcional — se vazio, usa o remetente)",
-            value="",
-            placeholder="Igual ao e-mail remetente",
-            key="smtp_user_manual",
-        )
-    with col_auth2:
-        smtp_password_input = st.text_input(
-            "Senha / Senha de aplicativo",
-            value=obter_secret_seguro("SMTP_PASSWORD", ""),
-            type="password",
-            key="smtp_password_manual",
-        )
-    with col_auth3:
-        usar_ssl_input = st.checkbox("SSL (465)", value=False, key="smtp_ssl_manual")
-
-    modo_simulacao_envio = st.checkbox(
-        "Modo simulação (não dispara e-mails reais)",
-        value=True,
-        key="modo_simulacao_envio",
+    email_remetente_input = st.text_input(
+        "Seu e-mail (referência de quem está enviando)",
+        value="",
+        placeholder="seu.nome@hospital.com.br",
+        key="email_remetente_manual",
     )
 
     selecionar_todos = st.checkbox("Selecionar todos os colaboradores", value=False, key="contas_sel_todos")
-
     if selecionar_todos:
         colabs_envio = lista_colaboradores_envio
         st.caption(f"Todos os **{len(colabs_envio)}** colaboradores selecionados.")
     else:
         colabs_envio = st.multiselect(
-            "Selecione os colaboradores que receberão o e-mail",
+            "Selecione os colaboradores",
             options=lista_colaboradores_envio,
             placeholder="Escolha um ou mais colaboradores",
             key="contas_envio_colabs",
         )
 
-    com_email_sel = sum(1 for c in colabs_envio if c.upper() in mapa_emails)
-    sem_email_sel = len(colabs_envio) - com_email_sel
-    st.caption(
-        f"E-mails carregados da aba 'emails': **{len(mapa_emails)}** | "
-        f"Selecionados com e-mail: **{com_email_sel}** | "
-        f"Sem e-mail cadastrado: **{sem_email_sel}**"
-    )
+    data_hoje_str = datetime.now(TZ_BR).strftime("%d/%m/%Y")
+    data_arq_str = datetime.now(TZ_BR).strftime("%Y%m%d")
 
-    if somente_mais_10:
-        st.caption("Aviso: o filtro **Somente contas +10 dias** está ativo — o corpo e o anexo conterão apenas contas +10 dias.")
-
-    remetente_limpo = email_remetente_input.strip()
-    remetente_valido = "@" in remetente_limpo
-
-    if st.button(
-        "Enviar E-mail",
-        type="primary",
-        disabled=(len(colabs_envio) == 0 or not remetente_valido),
-    ):
-        resultados, enviou_algum_real = enviar_emails_automaticamente(
-            colabs_selecionados=colabs_envio,
-            base_df=base_envio,
-            df_orig=df_orig_envio,
-            emails_map=mapa_emails,
-            so_mais_10=somente_mais_10,
-            remetente=remetente_limpo,
-            smtp_server=smtp_server_input.strip(),
-            smtp_port=smtp_port_input.strip(),
-            smtp_user=smtp_user_input.strip(),
-            smtp_password=smtp_password_input,
-            usar_ssl=usar_ssl_input,
-            simulacao=modo_simulacao_envio,
+    if colabs_envio:
+        zip_bytes = gerar_zip_colaboradores(
+            colabs_envio, base_envio, df_orig_envio, somente_mais_10, data_arq_str
         )
-        st.session_state["ultimo_resultado_envio"] = resultados
-        if enviou_algum_real:
-            st.rerun()
+        st.download_button(
+            "Baixar todos os .xlsx em .ZIP",
+            data=zip_bytes,
+            file_name=f"Contas_Colaboradores_{data_arq_str}.zip",
+            mime="application/zip",
+            key="dl_zip_colabs",
+        )
 
-    if st.session_state.get("ultimo_resultado_envio"):
-        for colab, detalhe, status in st.session_state["ultimo_resultado_envio"]:
-            if status == "ok":
-                st.success(f"**{colab}**: {detalhe}")
-            elif status in ("ignorado", "bloqueado"):
-                st.warning(f"**{colab}**: {detalhe}")
+    for colab in colabs_envio:
+        mask_colab = base_envio["colaborador"] == colab
+        if somente_mais_10:
+            mask_colab &= base_envio["dias"] > 10
+
+        df_colab = df_orig_envio[mask_colab].drop(columns=["Data Envio Email"], errors="ignore")
+        ids_colab = base_envio.loc[mask_colab, "conta_id"].astype(str).tolist()
+        if df_colab.empty:
+            continue
+
+        email_dest = mapa_emails.get(colab.upper(), "").strip()
+        qtd_colab = len(df_colab)
+        assunto_colab = ASSUNTO_PADRAO.format(colaborador=colab, data=data_hoje_str)
+
+        linhas_resumo = "\n".join(
+            f"- {r.iloc[0]} | {r.iloc[2] if len(r) > 2 else ''} | {r.iloc[3] if len(r) > 3 else ''}"
+            for _, r in df_colab.head(25).iterrows()
+        )
+        corpo_colab = (
+            f"Olá, {colab}.\n\n"
+            f"Seguem suas contas para acompanhamento ({qtd_colab} contas):\n\n"
+            f"{linhas_resumo}\n\n"
+            f"Atenciosamente,\n{email_remetente_input.strip() or 'Equipe de Controle'}"
+        )
+
+        mailto_url = (
+            f"mailto:{quote(email_dest)}"
+            f"?subject={quote(assunto_colab)}"
+            f"&body={quote(corpo_colab)}"
+        )
+
+        c1, c2, c3, c4 = st.columns([3, 2, 2, 2])
+        with c1:
+            st.markdown(f"**{colab}** ({qtd_colab} contas)  \n`{email_dest or 'Sem e-mail na aba emails'}`")
+        with c2:
+            if email_dest:
+                st.link_button("Abrir no e-mail", mailto_url, use_container_width=True)
             else:
-                st.error(f"**{colab}**: {detalhe}")
+                st.button("Sem e-mail", disabled=True, key=f"no_mail_{colab}", use_container_width=True)
+        with c3:
+            st.download_button(
+                "Baixar .xlsx",
+                data=gerar_anexo_excel(df_colab),
+                file_name=f"Contas_{colab.replace(' ', '_')}_{data_arq_str}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key=f"dl_{colab}",
+                use_container_width=True,
+            )
+        with c4:
+            if st.button("Marcar enviado", key=f"mark_{colab}", use_container_width=True):
+                agora_envio = datetime.now(TZ_BR).strftime("%d/%m/%Y %H:%M")
+                registrar_envios_email(
+                    ids_colab,
+                    email_remetente_input.strip() or "manual",
+                    email_dest,
+                    agora_envio,
+                )
+                st.rerun()
 
 
 # ==========================================
@@ -1032,7 +855,6 @@ with aba_historico:
                 mask_fin &= finalizadas_hist["colaborador"].isin(colab_hist_sel)
         fin_filtrada = finalizadas_hist[mask_fin].copy() if not finalizadas_hist.empty else pd.DataFrame()
 
-        # --- INDICADORES GERAIS (VISÃO HOSPITALAR: BACKLOG, VAZÃO, LEAD TIME E EXPOSIÇÃO) ---
         st.divider()
         ultimas_filtradas = aberta_filtrada.drop_duplicates(subset=["conta_id"], keep="last")
         ids_finalizadas_geral = set(finalizadas_hist["conta_id"].unique()) if not finalizadas_hist.empty else set()
@@ -1052,7 +874,6 @@ with aba_historico:
         valor_abertas_mais_10 = abertas_ativas.loc[mask_abertas_mais_10, "valor"].sum() if qtd_abertas_mais_10 > 0 else 0.0
         pct_abertas_mais_10 = (qtd_abertas_mais_10 / qtd_abertas_ativas * 100.0) if qtd_abertas_ativas > 0 else 0.0
 
-        # Médias e medianas: Dias Local Atual e Dias Total
         media_local_abertas = media_valida(abertas_ativas["dias_local_atual"]) if not abertas_ativas.empty else None
         mediana_local_abertas = mediana_valida(abertas_ativas["dias_local_atual"]) if not abertas_ativas.empty else None
 
@@ -1071,74 +892,24 @@ with aba_historico:
         ticket_medio_aberto = (valor_aberto_ativo / qtd_abertas_ativas) if qtd_abertas_ativas > 0 else None
         ticket_medio_fin = (valor_finalizado / qtd_finalizadas) if qtd_finalizadas > 0 else None
 
-        # Linha 1: Volume, Vazão e Aging Crítico
         k1, k2, k3, k4 = st.columns(4)
-        k1.metric(
-            "Contas em Aberto (Ativas)",
-            f"{qtd_abertas_ativas:,}".replace(",", "."),
-            f"Valor: {formatar_brl(valor_aberto_ativo)}",
-        )
-        k2.metric(
-            "Contas Finalizadas",
-            f"{qtd_finalizadas:,}".replace(",", "."),
-            f"Valor: {formatar_brl(valor_finalizado)}",
-        )
-        k3.metric(
-            "Taxa de Finalização (Vazão)",
-            f"{taxa_finalizacao:.1f}%" if taxa_finalizacao is not None else "—",
-            f"Base total: {total_base_fluxo:,} contas".replace(",", "."),
-        )
-        k4.metric(
-            "Backlog Crítico (+10 dias)",
-            f"{qtd_abertas_mais_10:,}".replace(",", "."),
-            f"{pct_abertas_mais_10:.1f}% do aberto | {formatar_brl(valor_abertas_mais_10)}",
-            delta_color="inverse",
-        )
+        k1.metric("Contas em Aberto (Ativas)", f"{qtd_abertas_ativas:,}".replace(",", "."), f"Valor: {formatar_brl(valor_aberto_ativo)}")
+        k2.metric("Contas Finalizadas", f"{qtd_finalizadas:,}".replace(",", "."), f"Valor: {formatar_brl(valor_finalizado)}")
+        k3.metric("Taxa de Finalização (Vazão)", f"{taxa_finalizacao:.1f}%" if taxa_finalizacao is not None else "—", f"Base total: {total_base_fluxo:,} contas".replace(",", "."))
+        k4.metric("Backlog Crítico (+10 dias)", f"{qtd_abertas_mais_10:,}".replace(",", "."), f"{pct_abertas_mais_10:.1f}% do aberto | {formatar_brl(valor_abertas_mais_10)}", delta_color="inverse")
 
-        # Linha 2: Dias Local Atual e Dias Total (Em Aberto vs. Finalizadas)
         k5, k6, k7, k8 = st.columns(4)
-        k5.metric(
-            "Média Dias Local Atual (Em Aberto)",
-            f"{media_local_abertas:.1f} dias" if media_local_abertas is not None else "—",
-            f"Mediana: {mediana_local_abertas:.1f} dias" if mediana_local_abertas is not None else "Sem contas em aberto",
-        )
-        k6.metric(
-            "Média Dias Total (Em Aberto)",
-            f"{media_total_abertas:.1f} dias" if media_total_abertas is not None else "—",
-            f"Mediana: {mediana_total_abertas:.1f} dias" if mediana_total_abertas is not None else "Sem dados de Dias Total",
-        )
-        k7.metric(
-            "Média Dias Local Atual (Finalizadas)",
-            f"{media_local_fin:.1f} dias" if media_local_fin is not None else "—",
-            f"Mediana: {mediana_local_fin:.1f} dias" if mediana_local_fin is not None else "Sem finalizações no filtro",
-        )
-        k8.metric(
-            "Média Dias Total (Finalizadas)",
-            f"{media_total_fin:.1f} dias" if media_total_fin is not None else "—",
-            f"Mediana: {mediana_total_fin:.1f} dias" if mediana_total_fin is not None else "Sem dados de Dias Total",
-        )
+        k5.metric("Média Dias Local Atual (Em Aberto)", f"{media_local_abertas:.1f} dias" if media_local_abertas is not None else "—", f"Mediana: {mediana_local_abertas:.1f} dias" if mediana_local_abertas is not None else "Sem contas em aberto")
+        k6.metric("Média Dias Total (Em Aberto)", f"{media_total_abertas:.1f} dias" if media_total_abertas is not None else "—", f"Mediana: {mediana_total_abertas:.1f} dias" if mediana_total_abertas is not None else "Sem dados de Dias Total")
+        k7.metric("Média Dias Local Atual (Finalizadas)", f"{media_local_fin:.1f} dias" if media_local_fin is not None else "—", f"Mediana: {mediana_local_fin:.1f} dias" if mediana_local_fin is not None else "Sem finalizações no filtro")
+        k8.metric("Média Dias Total (Finalizadas)", f"{media_total_fin:.1f} dias" if media_total_fin is not None else "—", f"Mediana: {mediana_total_fin:.1f} dias" if mediana_total_fin is not None else "Sem dados de Dias Total")
 
-        # Linha 3: Médias Gerais e Ticket Médio
         k9, k10, k11 = st.columns(3)
-        k9.metric(
-            "Média Dias Local Atual (Geral)",
-            f"{media_local_geral:.1f} dias" if media_local_geral is not None else "—",
-            f"{len(ultimas_filtradas):,} contas rastreadas".replace(",", "."),
-        )
-        k10.metric(
-            "Média Dias Total (Geral)",
-            f"{media_total_geral:.1f} dias" if media_total_geral is not None else "—",
-            f"{len(ultimas_filtradas):,} contas rastreadas".replace(",", "."),
-        )
-        k11.metric(
-            "Ticket Médio (Em Aberto)",
-            formatar_brl(ticket_medio_aberto) if ticket_medio_aberto is not None else "—",
-            f"Finalizadas: {formatar_brl(ticket_medio_fin)}" if ticket_medio_fin is not None else "Finalizadas: —",
-        )
+        k9.metric("Média Dias Local Atual (Geral)", f"{media_local_geral:.1f} dias" if media_local_geral is not None else "—", f"{len(ultimas_filtradas):,} contas rastreadas".replace(",", "."))
+        k10.metric("Média Dias Total (Geral)", f"{media_total_geral:.1f} dias" if media_total_geral is not None else "—", f"{len(ultimas_filtradas):,} contas rastreadas".replace(",", "."))
+        k11.metric("Ticket Médio (Em Aberto)", formatar_brl(ticket_medio_aberto) if ticket_medio_aberto is not None else "—", f"Finalizadas: {formatar_brl(ticket_medio_fin)}" if ticket_medio_fin is not None else "Finalizadas: —")
 
-        # --- RANKING DE COLABORADORES (QTD + MÉDIA DE DIAS) ---
         st.subheader("Ranking de Colaboradores (Quantidade de Contas e Média de Dias)")
-
         if ultimas_filtradas.empty:
             st.info("Nenhuma conta encontrada para os filtros selecionados.")
         else:
@@ -1157,10 +928,7 @@ with aba_historico:
             ranking["Posição"] = ranking.index + 1
 
             fig_rank = px.bar(
-                ranking,
-                x="colaborador",
-                y="Qtd_Contas",
-                text="Qtd_Contas",
+                ranking, x="colaborador", y="Qtd_Contas", text="Qtd_Contas",
                 hover_data=["Media_Dias_Local", "Media_Dias_Total"],
                 labels={
                     "colaborador": "Colaborador",
@@ -1174,17 +942,12 @@ with aba_historico:
 
             ranking_exibir = ranking[["Posição", "colaborador", "Qtd_Contas", "Media_Dias_Local", "Media_Dias_Total"]].copy()
             ranking_exibir.columns = [
-                "Posição",
-                "Colaborador",
-                "Qtd. de Contas",
-                "Média Dias Local Atual",
-                "Média Dias Total",
+                "Posição", "Colaborador", "Qtd. de Contas", "Média Dias Local Atual", "Média Dias Total",
             ]
             st.dataframe(ranking_exibir, use_container_width=True, hide_index=True)
 
         st.divider()
 
-        # --- VISÃO FECHADA (POR MÊS E COLABORADOR) ---
         st.subheader("Visão Fechada — Contas e Média de Dias por Mês e Colaborador")
         fechada_filtrada = fechada_hist.copy()
         if mes_sel:
@@ -1196,29 +959,18 @@ with aba_historico:
             st.info("Nenhum dado na visão fechada para os filtros selecionados.")
         else:
             fechada_exibir = fechada_filtrada[[
-                "ano_mes_hosp",
-                "colaborador",
-                "qtd_contas",
-                "media_dias_local",
-                "media_dias_total",
-                "media_dias_local_fechadas",
-                "media_dias_total_fechadas",
+                "ano_mes_hosp", "colaborador", "qtd_contas", "media_dias_local",
+                "media_dias_total", "media_dias_local_fechadas", "media_dias_total_fechadas",
                 "qtd_finalizadas",
             ]].copy()
             fechada_exibir.columns = [
-                "Mês (AAAA-MM)",
-                "Colaborador",
-                "Soma Qtd. de Contas",
-                "Média Dias Local Atual",
-                "Média Dias Total",
-                "Média Dias Local (Fechadas)",
-                "Média Dias Total (Fechadas)",
-                "Contas Fechadas",
+                "Mês (AAAA-MM)", "Colaborador", "Soma Qtd. de Contas",
+                "Média Dias Local Atual", "Média Dias Total",
+                "Média Dias Local (Fechadas)", "Média Dias Total (Fechadas)", "Contas Fechadas",
             ]
             st.dataframe(fechada_exibir, use_container_width=True, hide_index=True)
 
         st.divider()
 
-        # --- VISÃO ABERTA (SEQUENCIAL) ---
         st.subheader("Visão Aberta — Dados Sequenciais")
         st.dataframe(aberta_filtrada, use_container_width=True, hide_index=True)
