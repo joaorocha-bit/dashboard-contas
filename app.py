@@ -1,3 +1,4 @@
+import html
 import io
 import os
 import smtplib
@@ -15,17 +16,17 @@ ARQUIVO = "Pasta1.xlsm"
 ABA_BASE = 0          # Primeira aba da planilha
 ABA_EMAILS = "emails" # Aba com Coluna A = Colaborador, Coluna B = E-mail
 ARQUIVO_HISTORICO = "historico_contas.csv"
+ARQUIVO_LOG_EMAILS = "log_envios_email.csv"
 TZ_BR = ZoneInfo("America/Sao_Paulo")
 
-# --- CONFIGURAÇÕES FUTURAS DO E-MAIL (PREENCHER DEPOIS) ---
-EMAIL_REMETENTE = "seu.email@empresa.com.br"
+# --- CONFIGURAÇÕES DO E-MAIL ---
 ASSUNTO_PADRAO = "Controle de Contas - {colaborador} ({data})"
 MENSAGEM_PADRAO = (
     "Olá, {colaborador}.\n\n"
-    "Segue em anexo a relação das suas contas para acompanhamento ({qtd} contas).\n\n"
+    "Segue abaixo a relação completa das suas contas para acompanhamento ({qtd} contas), "
+    "também enviada em anexo.\n\n"
     "Atenciosamente,\nEquipe de Controle"
 )
-MODO_SIMULACAO = True  # Mude para False quando configurar o SMTP no Streamlit Secrets
 
 
 def limpar_valor(serie):
@@ -275,6 +276,55 @@ def carregar_emails():
         return {}
 
 
+def carregar_log_envios():
+    """Retorna {conta_id: data_envio_email} com o último envio registrado por conta."""
+    if not os.path.exists(ARQUIVO_LOG_EMAILS):
+        return {}
+    try:
+        df_log = pd.read_csv(ARQUIVO_LOG_EMAILS, dtype=str).fillna("")
+        if "conta_id" not in df_log.columns or "data_envio_email" not in df_log.columns:
+            return {}
+        df_log["conta_id"] = df_log["conta_id"].str.strip()
+        df_log["data_envio_email"] = df_log["data_envio_email"].str.strip()
+        df_log = df_log[df_log["conta_id"].ne("") & df_log["data_envio_email"].ne("")]
+        df_log = df_log.drop_duplicates(subset=["conta_id"], keep="last")
+        return dict(zip(df_log["conta_id"], df_log["data_envio_email"]))
+    except Exception:
+        return {}
+
+
+def registrar_envios_email(contas_ids, remetente, destinatario, data_envio_str):
+    """Persiste a data de envio por conta_id em log_envios_email.csv."""
+    colunas = ["conta_id", "data_envio_email", "remetente", "destinatario"]
+    if os.path.exists(ARQUIVO_LOG_EMAILS):
+        try:
+            df_atual = pd.read_csv(ARQUIVO_LOG_EMAILS, dtype=str).fillna("")
+            for col in colunas:
+                if col not in df_atual.columns:
+                    df_atual[col] = ""
+            df_atual = df_atual[colunas]
+        except Exception:
+            df_atual = pd.DataFrame(columns=colunas)
+    else:
+        df_atual = pd.DataFrame(columns=colunas)
+
+    novos = pd.DataFrame({
+        "conta_id": [str(cid).strip() for cid in contas_ids if str(cid).strip()],
+        "data_envio_email": data_envio_str,
+        "remetente": remetente,
+        "destinatario": destinatario,
+    })
+    if novos.empty:
+        return
+
+    combinado = (
+        pd.concat([df_atual, novos], ignore_index=True)
+        .drop_duplicates(subset=["conta_id"], keep="last")
+        .reset_index(drop=True)
+    )
+    combinado.to_csv(ARQUIVO_LOG_EMAILS, index=False)
+
+
 def carregar_historico_raw():
     colunas_padrao = [
         "snapshot_id",
@@ -488,61 +538,145 @@ def gerar_anexo_excel(df_filtrado):
     return buffer.getvalue()
 
 
-def enviar_email(colaborador, email_destino, df_contas_colab):
-    data_hoje = datetime.now(TZ_BR).strftime("%d/%m/%Y")
+def gerar_corpo_html(colaborador, qtd, df_contas_colab):
+    texto_escapado = html.escape(MENSAGEM_PADRAO.format(colaborador=colaborador, qtd=qtd)).replace("\n", "<br>")
+    ths = "".join(
+        f"<th style='border:1px solid #ccc;padding:6px 8px;background:#f2f4f8;text-align:left;white-space:nowrap;'>{html.escape(str(c))}</th>"
+        for c in df_contas_colab.columns
+    )
+    linhas_html = []
+    for _, row in df_contas_colab.iterrows():
+        tds = "".join(
+            f"<td style='border:1px solid #ccc;padding:5px 8px;white-space:nowrap;'>{html.escape('' if pd.isna(v) else str(v))}</td>"
+            for v in row
+        )
+        linhas_html.append(f"<tr>{tds}</tr>")
+    return (
+        "<div style='font-family:Arial,sans-serif;font-size:13px;color:#222;'>"
+        f"<p>{texto_escapado}</p>"
+        "<table style='border-collapse:collapse;width:100%;font-size:12px;'>"
+        f"<thead><tr>{ths}</tr></thead>"
+        f"<tbody>{''.join(linhas_html)}</tbody>"
+        "</table></div>"
+    )
+
+
+def obter_secret_seguro(chave, padrao=""):
+    try:
+        return str(st.secrets.get(chave, padrao) or padrao)
+    except Exception:
+        return padrao
+
+
+def montar_mensagem_email(remetente, destinatario, colaborador, df_contas_colab):
+    agora = datetime.now(TZ_BR)
+    data_hoje = agora.strftime("%d/%m/%Y")
     qtd = len(df_contas_colab)
 
     assunto = ASSUNTO_PADRAO.format(colaborador=colaborador, data=data_hoje)
-    corpo = MENSAGEM_PADRAO.format(colaborador=colaborador, qtd=qtd, data=data_hoje)
+    corpo_texto = MENSAGEM_PADRAO.format(colaborador=colaborador, qtd=qtd, data=data_hoje)
+    corpo_html = gerar_corpo_html(colaborador, qtd, df_contas_colab)
     anexo_bytes = gerar_anexo_excel(df_contas_colab)
-    nome_arquivo = f"Contas_{colaborador.replace(' ', '_')}_{datetime.now(TZ_BR).strftime('%Y%m%d')}.xlsx"
+    nome_anexo = f"Contas_{colaborador.replace(' ', '_')}_{agora.strftime('%Y%m%d')}.xlsx"
 
     msg = EmailMessage()
+    msg["From"] = remetente
+    msg["To"] = destinatario
     msg["Subject"] = assunto
-    msg["From"] = EMAIL_REMETENTE
-    msg["To"] = email_destino
-    msg.set_content(corpo)
+    msg.set_content(corpo_texto)
+    msg.add_alternative(corpo_html, subtype="html")
     msg.add_attachment(
         anexo_bytes,
         maintype="application",
         subtype="vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        filename=nome_arquivo,
+        filename=nome_anexo,
     )
-
-    if MODO_SIMULACAO:
-        return True, f"[Simulação] Pronto para enviar '{nome_arquivo}' ({qtd} contas) para {email_destino}"
-
-    try:
-        with smtplib.SMTP(st.secrets["SMTP_SERVER"], int(st.secrets["SMTP_PORT"])) as server:
-            server.starttls()
-            server.login(st.secrets["SMTP_USER"], st.secrets["SMTP_PASSWORD"])
-            server.send_message(msg)
-        return True, f"Enviado para {email_destino} ({qtd} contas)"
-    except Exception as e:
-        return False, f"Erro ao enviar para {email_destino}: {e}"
+    return msg, nome_anexo
 
 
-def validar_e_preparar_envio(colabs_selecionados, base_df, df_orig, emails_map, so_mais_10, simulacao):
+def enviar_emails_automaticamente(
+    colabs_selecionados,
+    base_df,
+    df_orig,
+    emails_map,
+    so_mais_10,
+    remetente,
+    smtp_server,
+    smtp_port,
+    smtp_user,
+    smtp_password,
+    usar_ssl,
+    simulacao,
+):
     resultados = []
+    mensagens_para_enviar = []
+    enviou_algum_real = False
+
     for colab in colabs_selecionados:
         mask_colab = base_df["colaborador"] == colab
         if so_mais_10:
             mask_colab &= base_df["dias"] > 10
 
-        df_colab = df_orig[mask_colab]
+        df_colab = df_orig[mask_colab].drop(columns=["Data Envio Email"], errors="ignore")
+        ids_colab = base_df.loc[mask_colab, "conta_id"].astype(str).tolist()
+
         if df_colab.empty:
-            resultados.append((colab, "Sem contas para enviar com o filtro atual", "ignorado"))
+            resultados.append((colab, "Sem contas para enviar com o filtro atual.", "ignorado"))
             continue
 
-        email_dest = emails_map.get(colab.upper())
-        if not email_dest and not simulacao:
-            resultados.append((colab, "Envio bloqueado: e-mail não cadastrado na aba 'emails'", "bloqueado"))
+        email_dest = emails_map.get(colab.upper(), "").strip()
+        if not email_dest or "@" not in email_dest:
+            resultados.append((colab, "Envio bloqueado: e-mail não cadastrado na aba 'emails'.", "bloqueado"))
             continue
 
-        destino_efetivo = email_dest or "sem_email_cadastrado@pendente.com"
-        ok, detalhe = enviar_email(colab, destino_efetivo, df_colab)
-        resultados.append((colab, detalhe, "ok" if ok else "erro"))
-    return resultados
+        msg, nome_anexo = montar_mensagem_email(remetente, email_dest, colab, df_colab)
+        mensagens_para_enviar.append((colab, email_dest, len(df_colab), nome_anexo, msg, ids_colab))
+
+    if not mensagens_para_enviar:
+        return resultados, False
+
+    if simulacao:
+        for colab, email_dest, qtd, nome_anexo, _, _ in mensagens_para_enviar:
+            resultados.append((
+                colab,
+                f"[Simulação] De: {remetente} -> Para: {email_dest} | {qtd} contas | corpo HTML + anexo '{nome_anexo}' (não grava Data Envio Email)",
+                "ok",
+            ))
+        return resultados, False
+
+    try:
+        porta = int(smtp_port)
+        if usar_ssl:
+            server = smtplib.SMTP_SSL(smtp_server, porta, timeout=30)
+        else:
+            server = smtplib.SMTP(smtp_server, porta, timeout=30)
+            server.ehlo()
+            server.starttls()
+            server.ehlo()
+
+        with server:
+            usuario_login = smtp_user.strip() or remetente
+            if usuario_login and smtp_password:
+                server.login(usuario_login, smtp_password)
+
+            for colab, email_dest, qtd, nome_anexo, msg, ids_colab in mensagens_para_enviar:
+                try:
+                    server.send_message(msg)
+                    data_envio_str = datetime.now(TZ_BR).strftime("%d/%m/%Y %H:%M")
+                    registrar_envios_email(ids_colab, remetente, email_dest, data_envio_str)
+                    enviou_algum_real = True
+                    resultados.append((
+                        colab,
+                        f"Enviado de {remetente} para {email_dest} ({qtd} contas + '{nome_anexo}') em {data_envio_str}",
+                        "ok",
+                    ))
+                except Exception as exc:
+                    resultados.append((colab, f"Erro ao enviar para {email_dest}: {exc}", "erro"))
+    except Exception as exc:
+        for colab, email_dest, _, _, _, _ in mensagens_para_enviar:
+            resultados.append((colab, f"Falha na conexão SMTP ({smtp_server}:{smtp_port}) para {email_dest}: {exc}", "erro"))
+
+    return resultados, enviou_algum_real
 
 
 # --- CABEÇALHO ---
@@ -556,7 +690,16 @@ with col_btn:
         st.cache_data.clear()
         st.rerun()
 
-df_original, base = carregar_dados()
+df_original_raw, base_raw = carregar_dados()
+
+# Aplica a coluna "Data Envio Email" e o status "Email Enviado" fora do cache para refletir envios imediatamente
+mapa_log_envios = carregar_log_envios()
+base = base_raw.copy()
+df_original = df_original_raw.copy()
+datas_envio_serie = base["conta_id"].map(mapa_log_envios).fillna("")
+base["data_envio_email"] = datas_envio_serie
+base["email_enviado"] = datas_envio_serie.apply(lambda x: "Sim" if str(x).strip() else "Não")
+df_original["Data Envio Email"] = datas_envio_serie.values
 
 # Captura automática na janela das 23h (23:00 às 23:59) antes da atualização diária seguinte
 if agora_br.hour == 23:
@@ -682,10 +825,24 @@ with aba_dashboard:
 with aba_contas:
     st.subheader("Base Completa de Contas")
 
-    somente_mais_10 = st.toggle("Somente contas +10 dias", value=False, key="contas_mais_10")
+    col_f_top1, col_f_top2 = st.columns([2, 2])
+    with col_f_top1:
+        somente_mais_10 = st.toggle("Somente contas +10 dias", value=False, key="contas_mais_10")
+    with col_f_top2:
+        email_enviado_sel = st.multiselect(
+            "Email Enviado",
+            options=["Sim", "Não"],
+            placeholder="Todos (Sim e Não)",
+            key="contas_email_enviado",
+        )
+
     mask_padrao_contas, _ = render_filtros_padrao(base, "contas")
 
-    mask_tabela = mask_padrao_contas.copy()
+    mask_base_aba = mask_padrao_contas.copy()
+    if email_enviado_sel:
+        mask_base_aba &= base["email_enviado"].isin(email_enviado_sel)
+
+    mask_tabela = mask_base_aba.copy()
     if somente_mais_10:
         mask_tabela &= base["dias"] > 10
 
@@ -707,8 +864,8 @@ with aba_contas:
 
     st.subheader("Enviar E-mail para Colaboradores")
 
-    base_envio = base[mask_padrao_contas]
-    df_orig_envio = df_original[mask_padrao_contas]
+    base_envio = base[mask_base_aba]
+    df_orig_envio = df_original[mask_base_aba]
     lista_colaboradores_envio = sorted(
         [c for c in base_envio["colaborador"].dropna().unique().tolist() if str(c).strip()]
     )
@@ -719,6 +876,51 @@ with aba_contas:
             "Quando você criá-la (Coluna A = Nome do Colaborador, Coluna B = E-mail), "
             "o app fará o vínculo automaticamente."
         )
+
+    col_rem1, col_rem2, col_rem3 = st.columns([3, 2, 1])
+    with col_rem1:
+        email_remetente_input = st.text_input(
+            "Seu e-mail remetente (qualquer usuário preenche aqui)",
+            value="",
+            placeholder="seu.nome@hospital.com.br",
+            key="email_remetente_manual",
+        )
+    with col_rem2:
+        smtp_server_input = st.text_input(
+            "Servidor SMTP",
+            value=obter_secret_seguro("SMTP_SERVER", "smtp.office365.com"),
+            key="smtp_server_manual",
+        )
+    with col_rem3:
+        smtp_port_input = st.text_input(
+            "Porta",
+            value=obter_secret_seguro("SMTP_PORT", "587"),
+            key="smtp_port_manual",
+        )
+
+    col_auth1, col_auth2, col_auth3 = st.columns([2, 2, 1])
+    with col_auth1:
+        smtp_user_input = st.text_input(
+            "Usuário SMTP (opcional — se vazio, usa o remetente)",
+            value="",
+            placeholder="Igual ao e-mail remetente",
+            key="smtp_user_manual",
+        )
+    with col_auth2:
+        smtp_password_input = st.text_input(
+            "Senha / Senha de aplicativo",
+            value=obter_secret_seguro("SMTP_PASSWORD", ""),
+            type="password",
+            key="smtp_password_manual",
+        )
+    with col_auth3:
+        usar_ssl_input = st.checkbox("SSL (465)", value=False, key="smtp_ssl_manual")
+
+    modo_simulacao_envio = st.checkbox(
+        "Modo simulação (não dispara e-mails reais)",
+        value=True,
+        key="modo_simulacao_envio",
+    )
 
     selecionar_todos = st.checkbox("Selecionar todos os colaboradores", value=False, key="contas_sel_todos")
 
@@ -742,19 +944,39 @@ with aba_contas:
     )
 
     if somente_mais_10:
-        st.caption("Aviso: o filtro **Somente contas +10 dias** está ativo — os anexos conterão apenas contas +10 dias.")
+        st.caption("Aviso: o filtro **Somente contas +10 dias** está ativo — o corpo e o anexo conterão apenas contas +10 dias.")
 
-    if st.button("Enviar E-mail", type="primary", disabled=(len(colabs_envio) == 0)):
-        resultados = validar_e_preparar_envio(
-            colabs_envio, base_envio, df_orig_envio, mapa_emails, somente_mais_10, MODO_SIMULACAO
+    remetente_limpo = email_remetente_input.strip()
+    remetente_valido = "@" in remetente_limpo
+
+    if st.button(
+        "Enviar E-mail",
+        type="primary",
+        disabled=(len(colabs_envio) == 0 or not remetente_valido),
+    ):
+        resultados, enviou_algum_real = enviar_emails_automaticamente(
+            colabs_selecionados=colabs_envio,
+            base_df=base_envio,
+            df_orig=df_orig_envio,
+            emails_map=mapa_emails,
+            so_mais_10=somente_mais_10,
+            remetente=remetente_limpo,
+            smtp_server=smtp_server_input.strip(),
+            smtp_port=smtp_port_input.strip(),
+            smtp_user=smtp_user_input.strip(),
+            smtp_password=smtp_password_input,
+            usar_ssl=usar_ssl_input,
+            simulacao=modo_simulacao_envio,
         )
+        st.session_state["ultimo_resultado_envio"] = resultados
+        if enviou_algum_real:
+            st.rerun()
 
-        for colab, detalhe, status in resultados:
+    if st.session_state.get("ultimo_resultado_envio"):
+        for colab, detalhe, status in st.session_state["ultimo_resultado_envio"]:
             if status == "ok":
                 st.success(f"**{colab}**: {detalhe}")
-            elif status == "ignorado":
-                st.warning(f"**{colab}**: {detalhe}")
-            elif status == "bloqueado":
+            elif status in ("ignorado", "bloqueado"):
                 st.warning(f"**{colab}**: {detalhe}")
             else:
                 st.error(f"**{colab}**: {detalhe}")
