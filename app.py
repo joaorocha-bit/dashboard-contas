@@ -486,6 +486,29 @@ def processar_historico_e_finalizacoes(df_hist):
 
 
 # --- HELPERS DE E-MAIL (GMAIL VIA GOOGLE APPS SCRIPT — 1 E-MAIL SEPARADO POR PESSOA) ---
+
+def botao_download_excel(df, label, nome_base, key):
+    """Gera um .xlsx formatado em memória e exibe st.download_button."""
+    if df is None or df.empty:
+        return
+    buffer = io.BytesIO()
+    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+        df.to_excel(writer, index=False, sheet_name="Dados")
+        ws = writer.sheets["Dados"]
+        ws.freeze_panes = "A2"
+        for col_cells in ws.columns:
+            col_letter = col_cells[0].column_letter
+            max_len = max(len(str(c.value or "")) for c in col_cells)
+            ws.column_dimensions[col_letter].width = min(max(max_len + 3, 12), 45)
+    agora_str = datetime.now(TZ_BR).strftime("%Y%m%d_%H%M")
+    st.download_button(
+        label=label,
+        data=buffer.getvalue(),
+        file_name=f"{nome_base}_{agora_str}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        key=key,
+    )
+
 def gerar_anexo_excel(df_filtrado):
     buffer = io.BytesIO()
     with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
@@ -675,6 +698,7 @@ with aba_dashboard:
             tabela_total = resumo_total.copy()
             tabela_total["Valor"] = tabela_total["Valor"].apply(formatar_brl)
             st.dataframe(tabela_total, use_container_width=True, hide_index=True)
+            botao_download_excel(tabela_total, "Baixar Excel (.xlsx)", "resumo_total_colaborador", "dl_dash_total")
 
     with col_dir:
         st.subheader("Volume de Devoluções por Colaborador")
@@ -698,6 +722,7 @@ with aba_dashboard:
             tabela_devolu = resumo_devolu.copy()
             tabela_devolu["Valor"] = tabela_devolu["Valor"].apply(formatar_brl)
             st.dataframe(tabela_devolu, use_container_width=True, hide_index=True)
+            botao_download_excel(tabela_devolu, "Baixar Excel (.xlsx)", "devolucoes_colaborador", "dl_dash_devolu")
 
     st.divider()
     st.subheader("Aviso Separado — Particular e IPE")
@@ -707,6 +732,7 @@ with aba_dashboard:
     if qtd_part_ipe > 0:
         st.warning(f"**Atenção:** Existem **{qtd_part_ipe}** contas de **PARTICULAR / IPE** somando **{formatar_brl(valor_part_ipe)}**.")
         st.dataframe(df_orig_dash[mask_part_ipe], use_container_width=True, hide_index=True)
+        botao_download_excel(df_orig_dash[mask_part_ipe], "Baixar Particular/IPE (.xlsx)", "particular_ipe", "dl_dash_part_ipe")
     else:
         st.success("Nenhuma conta de PARTICULAR ou IPE encontrada na base atual.")
 
@@ -751,6 +777,7 @@ with aba_contas:
     c4.metric("Média Dias Total", f"{media_dias_total_contas:.1f} dias" if media_dias_total_contas is not None else "—")
 
     st.dataframe(df_exibir, use_container_width=True, hide_index=True)
+    botao_download_excel(df_exibir, "Baixar Tabela Filtrada (.xlsx)", "contas_filtradas", "dl_contas_base")
 
     st.divider()
     st.subheader("Envio de E-mails em Lote")
@@ -966,6 +993,7 @@ with aba_historico:
                 "Posição", "Colaborador", "Qtd. de Contas", "Média Dias Local Atual", "Média Dias Total",
             ]
             st.dataframe(ranking_exibir, use_container_width=True, hide_index=True)
+            botao_download_excel(ranking_exibir, "Baixar Ranking (.xlsx)", "historico_ranking", "dl_hist_ranking")
 
         st.divider()
         st.subheader("Visão Fechada — Contas e Média de Dias por Mês e Colaborador")
@@ -989,7 +1017,9 @@ with aba_historico:
                 "Média Dias Local (Fechadas)", "Média Dias Total (Fechadas)", "Contas Fechadas",
             ]
             st.dataframe(fechada_exibir, use_container_width=True, hide_index=True)
+            botao_download_excel(fechada_exibir, "Baixar Visão Fechada (.xlsx)", "historico_visao_fechada", "dl_hist_fechada")
 
         st.divider()
         st.subheader("Visão Aberta — Dados Sequenciais")
         st.dataframe(aberta_filtrada, use_container_width=True, hide_index=True)
+        botao_download_excel(aberta_filtrada, "Baixar Visão Aberta (.xlsx)", "historico_visao_aberta", "dl_hist_aberta")
