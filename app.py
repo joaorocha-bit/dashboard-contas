@@ -1,8 +1,9 @@
+import base64
+import html
 import io
 import os
-import zipfile
+import requests
 from datetime import datetime
-from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -16,12 +17,15 @@ ABA_BASE = 0          # Primeira aba da planilha
 ABA_EMAILS = "emails" # Aba com Coluna A = Colaborador, Coluna B = E-mail
 ARQUIVO_HISTORICO = "historico_contas.csv"
 ARQUIVO_LOG_EMAILS = "log_envios_email.csv"
+# Cole aqui a URL do seu Web App do Google Apps Script (ou configure em st.secrets["GMAIL_WEBHOOK_URL"])
+GMAIL_WEBHOOK_URL = "https://script.google.com/a/macros/hmv.org.br/s/AKfycby4YwXJVj-1w8NLMIPioWs9Ppgva4oOzpml2sSRvKMg2NUXmUOIZxIwZVvEuP9nmR936A/exec"
 TZ_BR = ZoneInfo("America/Sao_Paulo")
 
 ASSUNTO_PADRAO = "Controle de Contas - {colaborador} ({data})"
 MENSAGEM_PADRAO = (
     "Olá, {colaborador}.\n\n"
-    "Segue em anexo a relação das suas contas para acompanhamento ({qtd} contas).\n\n"
+    "Segue abaixo a relação das suas contas para acompanhamento ({qtd} contas), "
+    "também enviada em anexo.\n\n"
     "Atenciosamente,\nEquipe de Controle"
 )
 
@@ -159,13 +163,6 @@ def obter_mask_coluna_e(serie_e, data_referencia=None):
 
 
 def render_filtros_padrao(df_base, prefixo):
-    """
-    Aplica exatamente os mesmos filtros e regras da aba Histórico:
-    - Mês (ano_mes_hosp) decrescente
-    - Data (dia_hosp > 0) crescente
-    - Setor (local) alfabético
-    - Colaborador (colaborador) alfabético
-    """
     meses_disp = sorted(
         [m for m in df_base["ano_mes_hosp"].dropna().unique().tolist() if str(m).strip()],
         reverse=True,
@@ -324,22 +321,9 @@ def registrar_envios_email(contas_ids, remetente, destinatario, data_envio_str):
 
 def carregar_historico_raw():
     colunas_padrao = [
-        "snapshot_id",
-        "data_snapshot",
-        "ano_mes",
-        "dia",
-        "dt_ini_hosp",
-        "ano_mes_hosp",
-        "dia_hosp",
-        "conta_id",
-        "convenio",
-        "valor",
-        "local",
-        "dias",
-        "dias_local_atual",
-        "dias_total",
-        "status_col_i",
-        "colaborador",
+        "snapshot_id", "data_snapshot", "ano_mes", "dia", "dt_ini_hosp",
+        "ano_mes_hosp", "dia_hosp", "conta_id", "convenio", "valor",
+        "local", "dias", "dias_local_atual", "dias_total", "status_col_i", "colaborador",
     ]
     if not os.path.exists(ARQUIVO_HISTORICO):
         return pd.DataFrame(columns=colunas_padrao)
@@ -501,6 +485,7 @@ def processar_historico_e_finalizacoes(df_hist):
     return aberta, fechada, finalizadas
 
 
+# --- HELPERS DE E-MAIL (GMAIL VIA GOOGLE APPS SCRIPT — 1 E-MAIL SEPARADO POR PESSOA) ---
 def gerar_anexo_excel(df_filtrado):
     buffer = io.BytesIO()
     with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
@@ -508,19 +493,101 @@ def gerar_anexo_excel(df_filtrado):
     return buffer.getvalue()
 
 
-def gerar_zip_colaboradores(colabs_selecionados, base_df, df_orig, so_mais_10, data_arq_str):
-    buf_zip = io.BytesIO()
-    with zipfile.ZipFile(buf_zip, "w", zipfile.ZIP_DEFLATED) as zf:
-        for colab in colabs_selecionados:
-            mask_colab = base_df["colaborador"] == colab
-            if so_mais_10:
-                mask_colab &= base_df["dias"] > 10
-            df_colab = df_orig[mask_colab].drop(columns=["Data Envio Email"], errors="ignore")
-            if df_colab.empty:
-                continue
-            nome_arq = f"Contas_{colab.replace(' ', '_')}_{data_arq_str}.xlsx"
-            zf.writestr(nome_arq, gerar_anexo_excel(df_colab))
-    return buf_zip.getvalue()
+def gerar_corpo_html(colaborador, qtd, df_contas_colab):
+    texto = html.escape(MENSAGEM_PADRAO.format(colaborador=colaborador, qtd=qtd)).replace("\n", "<br>")
+    ths = "".join(
+        f"<th style='border:1px solid #d0d7de;padding:6px 8px;background:#f2f4f8;text-align:left;white-space:nowrap;'>{html.escape(str(c))}</th>"
+        for c in df_contas_colab.columns
+    )
+    linhas_html = []
+    for _, row in df_contas_colab.iterrows():
+        tds = "".join(
+            f"<td style='border:1px solid #d0d7de;padding:5px 8px;white-space:nowrap;'>{html.escape('' if pd.isna(v) else str(v))}</td>"
+            for v in row
+        )
+        linhas_html.append(f"<tr>{tds}</tr>")
+    return (
+        "<div style='font-family:Arial,sans-serif;font-size:13px;color:#222;'>"
+        f"<p>{texto}</p>"
+        "<table style='border-collapse:collapse;font-size:12px;'>"
+        f"<thead><tr>{ths}</tr></thead>"
+        f"<tbody>{''.join(linhas_html)}</tbody>"
+        "</table></div>"
+    )
+
+
+def obter_webhook_gmail():
+    """Lê a URL do Apps Script dos Secrets ou da constante GMAIL_WEBHOOK_URL."""
+    try:
+        url_secret = str(st.secrets.get("GMAIL_WEBHOOK_URL", "")).strip()
+        if url_secret:
+            return url_secret
+    except Exception:
+        pass
+    return GMAIL_WEBHOOK_URL.strip()
+
+
+def disparar_lote_gmail(colabs_selecionados, base_df, df_orig, emails_map, so_mais_10, remetente, webhook_url):
+    """
+    Envia 1 único POST para o Web App do Google Apps Script com o lote de e-mails individuais.
+    Cada colaborador recebe APENAS as suas próprias contas (tabela HTML + anexo .xlsx).
+    Ao confirmar sucesso, grava Data Envio Email automaticamente em log_envios_email.csv.
+    """
+    agora = datetime.now(TZ_BR)
+    data_hoje = agora.strftime("%d/%m/%Y")
+    lote = []
+    registros_envio = []
+    sem_email = []
+
+    for colab in colabs_selecionados:
+        mask_colab = base_df["colaborador"] == colab
+        if so_mais_10:
+            mask_colab &= base_df["dias"] > 10
+        df_colab = df_orig[mask_colab].drop(columns=["Data Envio Email"], errors="ignore")
+        ids_colab = base_df.loc[mask_colab, "conta_id"].astype(str).tolist()
+        if df_colab.empty:
+            continue
+
+        email_dest = emails_map.get(colab.upper(), "").strip()
+        if not email_dest or "@" not in email_dest:
+            sem_email.append(colab)
+            continue
+
+        qtd = len(df_colab)
+        anexo_bytes = gerar_anexo_excel(df_colab)
+        anexo_b64 = base64.b64encode(anexo_bytes).decode("ascii")
+        nome_anexo = f"Contas_{colab.replace(' ', '_')}_{agora.strftime('%Y%m%d')}.xlsx"
+
+        lote.append({
+            "para": email_dest,
+            "assunto": ASSUNTO_PADRAO.format(colaborador=colab, data=data_hoje),
+            "texto": MENSAGEM_PADRAO.format(colaborador=colab, qtd=qtd, data=data_hoje),
+            "html": gerar_corpo_html(colab, qtd, df_colab),
+            "anexo_base64": anexo_b64,
+            "nome_anexo": nome_anexo,
+        })
+        registros_envio.append((colab, email_dest, ids_colab))
+
+    if not lote:
+        return False, "Nenhum colaborador com e-mail válido e contas no filtro atual.", sem_email
+
+    try:
+        resp = requests.post(
+            webhook_url,
+            json={"lote": lote},
+            timeout=120,
+        )
+        resp.raise_for_status()
+        dados_resp = resp.json()
+        if dados_resp.get("ok"):
+            data_envio_str = datetime.now(TZ_BR).strftime("%d/%m/%Y %H:%M")
+            for colab, email_dest, ids_colab in registros_envio:
+                registrar_envios_email(ids_colab, remetente, email_dest, data_envio_str)
+            qtd_env = dados_resp.get("enviados", len(lote))
+            return True, f"**{qtd_env} e-mails individuais enviados pelo Gmail!** Data Envio Email preenchida automaticamente ({data_envio_str}).", sem_email
+        return False, f"O Google Apps Script retornou erro: {dados_resp}", sem_email
+    except Exception as exc:
+        return False, f"Erro ao chamar o Google Apps Script: {exc}", sem_email
 
 
 # --- CABEÇALHO ---
@@ -536,7 +603,7 @@ with col_btn:
 
 df_original_raw, base_raw = carregar_dados()
 
-# Coluna "Data Envio Email" e status "Email Enviado" fora do cache para atualizar na hora
+# Coluna "Data Envio Email" e status "Email Enviado" fora do cache para atualizar imediatamente
 mapa_log_envios = carregar_log_envios()
 base = base_raw.copy()
 df_original = df_original_raw.copy()
@@ -569,15 +636,12 @@ with aba_dashboard:
 
     qtd_total = len(base_dash)
     valor_total = base_dash["valor"].sum()
-
     mask_mais_10 = base_dash["dias"] > 10
     qtd_mais_10 = int(mask_mais_10.sum())
     valor_mais_10 = base_dash.loc[mask_mais_10, "valor"].sum()
-
     mask_devolu = base_dash["status_col_i"].str.contains("DEVOLU", case=False, na=False)
     qtd_devolu = int(mask_devolu.sum())
     valor_devolu = base_dash.loc[mask_devolu, "valor"].sum()
-
     media_dias_local_dash = media_valida(base_dash["dias_local_atual"])
     media_dias_total_dash = media_valida(base_dash["dias_total"])
 
@@ -589,7 +653,6 @@ with aba_dashboard:
     m5.metric("Média Dias Total", f"{media_dias_total_dash:.1f} dias" if media_dias_total_dash is not None else "—")
 
     st.divider()
-
     col_esq, col_dir = st.columns(2)
 
     with col_esq:
@@ -609,7 +672,6 @@ with aba_dashboard:
             )
             fig_total.update_traces(textposition="outside")
             st.plotly_chart(fig_total, use_container_width=True)
-
             tabela_total = resumo_total.copy()
             tabela_total["Valor"] = tabela_total["Valor"].apply(formatar_brl)
             st.dataframe(tabela_total, use_container_width=True, hide_index=True)
@@ -633,30 +695,24 @@ with aba_dashboard:
             )
             fig_devolu.update_traces(textposition="outside")
             st.plotly_chart(fig_devolu, use_container_width=True)
-
             tabela_devolu = resumo_devolu.copy()
             tabela_devolu["Valor"] = tabela_devolu["Valor"].apply(formatar_brl)
             st.dataframe(tabela_devolu, use_container_width=True, hide_index=True)
 
     st.divider()
-
     st.subheader("Aviso Separado — Particular e IPE")
     mask_part_ipe = base_dash["convenio"].str.contains("PARTICULAR|IPE", case=False, na=False)
     qtd_part_ipe = int(mask_part_ipe.sum())
     valor_part_ipe = base_dash.loc[mask_part_ipe, "valor"].sum()
-
     if qtd_part_ipe > 0:
-        st.warning(
-            f"**Atenção:** Existem **{qtd_part_ipe}** contas de **PARTICULAR / IPE** "
-            f"somando **{formatar_brl(valor_part_ipe)}**."
-        )
+        st.warning(f"**Atenção:** Existem **{qtd_part_ipe}** contas de **PARTICULAR / IPE** somando **{formatar_brl(valor_part_ipe)}**.")
         st.dataframe(df_orig_dash[mask_part_ipe], use_container_width=True, hide_index=True)
     else:
         st.success("Nenhuma conta de PARTICULAR ou IPE encontrada na base atual.")
 
 
 # ==========================================
-# ABA 2: TODAS AS CONTAS & ENVIO DE E-MAILS
+# ABA 2: TODAS AS CONTAS & ENVIO EM LOTE
 # ==========================================
 with aba_contas:
     st.subheader("Base Completa de Contas")
@@ -697,8 +753,7 @@ with aba_contas:
     st.dataframe(df_exibir, use_container_width=True, hide_index=True)
 
     st.divider()
-
-    st.subheader("Preparar E-mail por Colaborador (1 por pessoa)")
+    st.subheader("Envio de E-mails em Lote")
 
     base_envio = base[mask_base_aba]
     df_orig_envio = df_original[mask_base_aba]
@@ -706,22 +761,21 @@ with aba_contas:
         [c for c in base_envio["colaborador"].dropna().unique().tolist() if str(c).strip()]
     )
 
-    if not mapa_emails:
-        st.info(
-            "A aba **'emails'** ainda não foi encontrada na planilha `Pasta1.xlsm` ou não tem e-mails válidos preenchidos."
+    col_e1, col_e2 = st.columns([3, 2])
+    with col_e1:
+        email_remetente_input = st.text_input(
+            "Seu e-mail (remetente / resposta)",
+            value="",
+            placeholder="seu.nome@hospital.com.br",
+            key="email_remetente_manual",
         )
+    with col_e2:
+        st.write("")
+        st.write("")
+        selecionar_todos = st.checkbox("Selecionar todos os colaboradores", value=True, key="contas_sel_todos")
 
-    email_remetente_input = st.text_input(
-        "Seu e-mail (referência de quem está enviando)",
-        value="",
-        placeholder="seu.nome@hospital.com.br",
-        key="email_remetente_manual",
-    )
-
-    selecionar_todos = st.checkbox("Selecionar todos os colaboradores", value=False, key="contas_sel_todos")
     if selecionar_todos:
         colabs_envio = lista_colaboradores_envio
-        st.caption(f"Todos os **{len(colabs_envio)}** colaboradores selecionados.")
     else:
         colabs_envio = st.multiselect(
             "Selecione os colaboradores",
@@ -730,79 +784,50 @@ with aba_contas:
             key="contas_envio_colabs",
         )
 
-    data_hoje_str = datetime.now(TZ_BR).strftime("%d/%m/%Y")
-    data_arq_str = datetime.now(TZ_BR).strftime("%Y%m%d")
+    com_email_sel = sum(1 for c in colabs_envio if c.upper() in mapa_emails)
+    sem_email_sel = len(colabs_envio) - com_email_sel
+    st.caption(
+        f"Selecionados: **{len(colabs_envio)}** | "
+        f"Com e-mail cadastrado: **{com_email_sel}** | "
+        f"Sem e-mail: **{sem_email_sel}**"
+    )
 
-    if colabs_envio:
-        zip_bytes = gerar_zip_colaboradores(
-            colabs_envio, base_envio, df_orig_envio, somente_mais_10, data_arq_str
-        )
-        st.download_button(
-            "Baixar todos os .xlsx em .ZIP",
-            data=zip_bytes,
-            file_name=f"Contas_Colaboradores_{data_arq_str}.zip",
-            mime="application/zip",
-            key="dl_zip_colabs",
-        )
+    webhook_gmail = obter_webhook_gmail()
+    if not webhook_gmail:
+        webhook_gmail = st.text_input(
+            "URL do Google Apps Script (Gmail)",
+            value="",
+            placeholder="https://script.google.com/macros/s/.../exec",
+            help="Cole uma vez aqui ou salve em st.secrets['GMAIL_WEBHOOK_URL'] / constante GMAIL_WEBHOOK_URL no topo do código.",
+            key="gmail_webhook_input",
+        ).strip()
 
-    for colab in colabs_envio:
-        mask_colab = base_envio["colaborador"] == colab
-        if somente_mais_10:
-            mask_colab &= base_envio["dias"] > 10
+    remetente_limpo = email_remetente_input.strip()
+    webhook_valido = webhook_gmail.startswith("http")
+    pode_executar = len(colabs_envio) > 0 and com_email_sel > 0 and webhook_valido
 
-        df_colab = df_orig_envio[mask_colab].drop(columns=["Data Envio Email"], errors="ignore")
-        ids_colab = base_envio.loc[mask_colab, "conta_id"].astype(str).tolist()
-        if df_colab.empty:
-            continue
-
-        email_dest = mapa_emails.get(colab.upper(), "").strip()
-        qtd_colab = len(df_colab)
-        assunto_colab = ASSUNTO_PADRAO.format(colaborador=colab, data=data_hoje_str)
-
-        linhas_resumo = "\n".join(
-            f"- {r.iloc[0]} | {r.iloc[2] if len(r) > 2 else ''} | {r.iloc[3] if len(r) > 3 else ''}"
-            for _, r in df_colab.head(25).iterrows()
-        )
-        corpo_colab = (
-            f"Olá, {colab}.\n\n"
-            f"Seguem suas contas para acompanhamento ({qtd_colab} contas):\n\n"
-            f"{linhas_resumo}\n\n"
-            f"Atenciosamente,\n{email_remetente_input.strip() or 'Equipe de Controle'}"
-        )
-
-        mailto_url = (
-            f"mailto:{quote(email_dest)}"
-            f"?subject={quote(assunto_colab)}"
-            f"&body={quote(corpo_colab)}"
-        )
-
-        c1, c2, c3, c4 = st.columns([3, 2, 2, 2])
-        with c1:
-            st.markdown(f"**{colab}** ({qtd_colab} contas)  \n`{email_dest or 'Sem e-mail na aba emails'}`")
-        with c2:
-            if email_dest:
-                st.link_button("Abrir no e-mail", mailto_url, use_container_width=True)
-            else:
-                st.button("Sem e-mail", disabled=True, key=f"no_mail_{colab}", use_container_width=True)
-        with c3:
-            st.download_button(
-                "Baixar .xlsx",
-                data=gerar_anexo_excel(df_colab),
-                file_name=f"Contas_{colab.replace(' ', '_')}_{data_arq_str}.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                key=f"dl_{colab}",
-                use_container_width=True,
+    if st.button(
+        f"Enviar {com_email_sel} E-mails Individuais pelo Gmail (1 por pessoa)",
+        type="primary",
+        disabled=not pode_executar,
+    ):
+        with st.spinner(f"Disparando {com_email_sel} e-mails individuais pelo Gmail e marcando enviados..."):
+            ok_envio, msg_envio, sem_email_lista = disparar_lote_gmail(
+                colabs_envio, base_envio, df_orig_envio,
+                mapa_emails, somente_mais_10, remetente_limpo, webhook_gmail,
             )
-        with c4:
-            if st.button("Marcar enviado", key=f"mark_{colab}", use_container_width=True):
-                agora_envio = datetime.now(TZ_BR).strftime("%d/%m/%Y %H:%M")
-                registrar_envios_email(
-                    ids_colab,
-                    email_remetente_input.strip() or "manual",
-                    email_dest,
-                    agora_envio,
-                )
-                st.rerun()
+        st.session_state["gmail_ultimo_status"] = (ok_envio, msg_envio, sem_email_lista)
+        if ok_envio:
+            st.rerun()
+
+    if st.session_state.get("gmail_ultimo_status"):
+        ok_envio, msg_envio, sem_email_lista = st.session_state["gmail_ultimo_status"]
+        if ok_envio:
+            st.success(msg_envio)
+        else:
+            st.error(msg_envio)
+        if sem_email_lista:
+            st.warning(f"Ignorados por falta de e-mail na aba 'emails': {', '.join(sem_email_lista)}")
 
 
 # ==========================================
@@ -862,10 +887,8 @@ with aba_historico:
 
         qtd_abertas_ativas = len(abertas_ativas)
         valor_aberto_ativo = abertas_ativas["valor"].sum() if not abertas_ativas.empty else 0.0
-
         qtd_finalizadas = len(fin_filtrada)
         valor_finalizado = fin_filtrada["valor"].sum() if not fin_filtrada.empty else 0.0
-
         total_base_fluxo = qtd_abertas_ativas + qtd_finalizadas
         taxa_finalizacao = (qtd_finalizadas / total_base_fluxo * 100.0) if total_base_fluxo > 0 else None
 
@@ -876,13 +899,11 @@ with aba_historico:
 
         media_local_abertas = media_valida(abertas_ativas["dias_local_atual"]) if not abertas_ativas.empty else None
         mediana_local_abertas = mediana_valida(abertas_ativas["dias_local_atual"]) if not abertas_ativas.empty else None
-
         media_total_abertas = media_valida(abertas_ativas["dias_total"]) if not abertas_ativas.empty else None
         mediana_total_abertas = mediana_valida(abertas_ativas["dias_total"]) if not abertas_ativas.empty else None
 
         media_local_fin = media_valida(fin_filtrada["dias_local_atual"]) if not fin_filtrada.empty else None
         mediana_local_fin = mediana_valida(fin_filtrada["dias_local_atual"]) if not fin_filtrada.empty else None
-
         media_total_fin = media_valida(fin_filtrada["dias_total"]) if not fin_filtrada.empty else None
         mediana_total_fin = mediana_valida(fin_filtrada["dias_total"]) if not fin_filtrada.empty else None
 
@@ -947,7 +968,6 @@ with aba_historico:
             st.dataframe(ranking_exibir, use_container_width=True, hide_index=True)
 
         st.divider()
-
         st.subheader("Visão Fechada — Contas e Média de Dias por Mês e Colaborador")
         fechada_filtrada = fechada_hist.copy()
         if mes_sel:
@@ -971,6 +991,5 @@ with aba_historico:
             st.dataframe(fechada_exibir, use_container_width=True, hide_index=True)
 
         st.divider()
-
         st.subheader("Visão Aberta — Dados Sequenciais")
         st.dataframe(aberta_filtrada, use_container_width=True, hide_index=True)
