@@ -2,8 +2,13 @@ import base64
 import html
 import io
 import os
+import posixpath
+import re
 import requests
+import zipfile
+import xml.etree.ElementTree as ET
 from datetime import datetime
+from xml.sax.saxutils import escape as xml_escape
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -17,8 +22,9 @@ ABA_BASE = 0          # Primeira aba da planilha
 ABA_EMAILS = "emails" # Aba com Coluna A = Colaborador, Coluna B = E-mail
 ARQUIVO_HISTORICO = "historico_contas.csv"
 ARQUIVO_LOG_EMAILS = "log_envios_email.csv"
+ARQUIVO_EMAILS_OVERRIDE = "emails_override.csv"
 # Cole aqui a URL do seu Web App do Google Apps Script (ou configure em st.secrets["GMAIL_WEBHOOK_URL"])
-GMAIL_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycby4YwXJVj-1w8NLMIPioWs9Ppgva4oOzpml2sSRvKMg2NUXmUOIZxIwZVvEuP9nmR936A/exec"
+GMAIL_WEBHOOK_URL = ""
 TZ_BR = ZoneInfo("America/Sao_Paulo")
 
 ASSUNTO_PADRAO = "Controle de Contas - {colaborador} ({data})"
@@ -259,15 +265,699 @@ def carregar_dados():
     return df[mask_final].copy(), base[mask_final].copy()
 
 
+# ==========================================
+# CAMADA DE PERSISTÊNCIA E GESTÃO DE E-MAILS
+# (Excel .xlsm seguro + GitHub Sync + Modal)
+# ==========================================
+EMAIL_REGEX = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def email_valido(email_str):
+    e = str(email_str or "").strip()
+    if not e:
+        return True
+    return bool(EMAIL_REGEX.match(e))
+
+
 @st.cache_data(ttl=600)
-def carregar_emails():
+def carregar_todos_colaboradores_excel():
+    """
+    Lê todos os colaboradores distintos da aba principal do Excel (sem o corte de data),
+    para que nenhum colaborador fique de fora da janela de cadastro de e-mails.
+    """
+    try:
+        df = pd.read_excel(ARQUIVO, sheet_name=ABA_BASE, skiprows=4, engine="openpyxl")
+        if df.shape[1] <= 10:
+            return []
+        col_k = df.iloc[:, 10].dropna().astype(str).str.strip()
+        nomes = [
+            n for n in col_k.unique().tolist()
+            if n and n.upper() not in ("NÃO INFORMADO", "NAO INFORMADO", "NAN", "NONE")
+        ]
+        return sorted(nomes, key=lambda s: s.lower())
+    except Exception:
+        return []
+
+
+@st.cache_data(ttl=600)
+def carregar_emails_excel():
+    """Retorna (nomes_display_por_chave, emails_por_chave) lidos da aba 'emails' do Excel."""
+    nomes_display = {}
+    emails_map = {}
     try:
         df_emails = pd.read_excel(ARQUIVO, sheet_name=ABA_EMAILS, engine="openpyxl")
-        nomes = df_emails.iloc[:, 0].fillna("").astype(str).str.strip().str.upper()
-        emails = df_emails.iloc[:, 1].fillna("").astype(str).str.strip()
-        return {n: e for n, e in zip(nomes, emails) if n and "@" in e}
+        if df_emails.shape[1] < 1:
+            return nomes_display, emails_map
+        col_nome = df_emails.iloc[:, 0].fillna("").astype(str).str.strip()
+        col_email = (
+            df_emails.iloc[:, 1].fillna("").astype(str).str.strip()
+            if df_emails.shape[1] >= 2
+            else pd.Series("", index=df_emails.index)
+        )
+        for nome_orig, email in zip(col_nome, col_email):
+            chave = nome_orig.upper()
+            if not chave:
+                continue
+            nomes_display[chave] = nome_orig
+            emails_map[chave] = email
     except Exception:
-        return {}
+        pass
+    return nomes_display, emails_map
+
+
+def carregar_emails_override():
+    """Lê fallback local caso Pasta1.xlsm estivesse bloqueado pelo Excel ao salvar."""
+    if not os.path.exists(ARQUIVO_EMAILS_OVERRIDE):
+        return {}, {}
+    try:
+        df_ov = pd.read_csv(ARQUIVO_EMAILS_OVERRIDE, dtype=str).fillna("")
+        nomes_display = {}
+        emails_map = {}
+        for _, row in df_ov.iterrows():
+            nome_orig = str(row.get("colaborador", "")).strip()
+            chave = nome_orig.upper()
+            if not chave:
+                continue
+            nomes_display[chave] = nome_orig
+            emails_map[chave] = str(row.get("email", "")).strip()
+        return nomes_display, emails_map
+    except Exception:
+        return {}, {}
+
+
+def salvar_emails_override(lista_linhas):
+    df_ov = pd.DataFrame(lista_linhas, columns=["colaborador", "email"])
+    df_ov.to_csv(ARQUIVO_EMAILS_OVERRIDE, index=False)
+
+
+def carregar_cadastro_emails_completo():
+    """
+    Combina aba 'emails' do Pasta1.xlsm + eventual override local.
+    Retorna:
+      - mapa_emails_ativos: {CHAVE_UPPER: email_valido} (usado no disparo)
+      - mapa_display: {CHAVE_UPPER: Nome Original}
+      - mapa_todos: {CHAVE_UPPER: email_str_ou_vazio}
+    """
+    disp_xl, map_xl = carregar_emails_excel()
+    disp_ov, map_ov = carregar_emails_override()
+
+    mapa_display = dict(disp_xl)
+    mapa_display.update(disp_ov)
+
+    mapa_todos = dict(map_xl)
+    mapa_todos.update(map_ov)
+
+    mapa_ativos = {
+        k: v.strip()
+        for k, v in mapa_todos.items()
+        if k and v and "@" in str(v)
+    }
+    return mapa_ativos, mapa_display, mapa_todos
+
+
+def _col_idx_to_letter(idx):
+    res = ""
+    while idx > 0:
+        idx, rem = divmod(idx - 1, 26)
+        res = chr(65 + rem) + res
+    return res
+
+
+def _col_letter_to_idx(letters):
+    res = 0
+    for ch in letters.upper():
+        if "A" <= ch <= "Z":
+            res = res * 26 + (ord(ch) - 64)
+    return res
+
+
+def _extrair_mapa_styles_linhas(sheet_xml):
+    estilos = {"header_a": "", "header_b": "", "data_a": "", "data_b": ""}
+    for chave, ref in [("header_a", "A1"), ("header_b", "B1"), ("data_a", "A2"), ("data_b", "B2")]:
+        m = re.search(rf'<c\b[^>]*\br="{ref}"[^>]*>', sheet_xml)
+        if m:
+            ms = re.search(r'\bs="(\d+)"', m.group(0))
+            if ms:
+                estilos[chave] = ms.group(1)
+    return estilos
+
+
+def _extrair_header_row_xml(sheet_xml):
+    m = re.search(r'<row\b[^>]*\br="1"[^>/]*>.*?</row>', sheet_xml, flags=re.DOTALL)
+    return m.group(0) if m else None
+
+
+def _extrair_colunas_extras_por_nome(caminho_arquivo, nome_aba, sheet_xml):
+    """
+    Preserva eventuais colunas extras (C, D, ...) da aba 'emails' associadas
+    ao nome do colaborador (Coluna A), para nunca perder dados extras ao regravar.
+    """
+    extras_por_chave = {}
+    max_col = 2
+    try:
+        df_ant = pd.read_excel(caminho_arquivo, sheet_name=nome_aba, engine="openpyxl")
+        nomes_por_linha = {}
+        if df_ant.shape[1] >= 1:
+            for i, val in enumerate(df_ant.iloc[:, 0].tolist(), start=2):
+                if pd.notna(val) and str(val).strip():
+                    nomes_por_linha[i] = str(val).strip().upper()
+    except Exception:
+        nomes_por_linha = {}
+
+    m_sd = re.search(r"<sheetData\b[^>/]*>(.*?)</sheetData>", sheet_xml, flags=re.DOTALL)
+    if not m_sd:
+        return extras_por_chave, max_col
+
+    for m_row in re.finditer(r"<row\b([^>]*)>(.*?)</row>", m_sd.group(1), flags=re.DOTALL):
+        row_attrs, row_body = m_row.group(1), m_row.group(2)
+        m_r = re.search(r'\br="(\d+)"', row_attrs)
+        if not m_r:
+            continue
+        rnum = int(m_r.group(1))
+        if rnum == 1:
+            continue
+        chave_nome = nomes_por_linha.get(rnum)
+        if not chave_nome:
+            continue
+        extras = []
+        for m_c in re.finditer(r"<c\b[^>]*?(?:/>|>.*?</c>)", row_body, flags=re.DOTALL):
+            c_xml = m_c.group(0)
+            m_ref = re.search(r'\br="([A-Z]+)\d+"', c_xml)
+            if not m_ref:
+                continue
+            col_letters = m_ref.group(1)
+            cidx = _col_letter_to_idx(col_letters)
+            if cidx > 2:
+                max_col = max(max_col, cidx)
+                extras.append((cidx, col_letters, c_xml))
+        if extras:
+            extras_por_chave[chave_nome] = extras
+    return extras_por_chave, max_col
+
+
+def _cell_inline_str(col_letter, row_num, valor, style_idx=""):
+    s_attr = f' s="{style_idx}"' if style_idx else ""
+    if valor is None or valor == "":
+        return f'<c r="{col_letter}{row_num}"{s_attr}/>' if style_idx else ""
+    txt = xml_escape(str(valor))
+    preserve = (
+        ' xml:space="preserve"'
+        if (txt.startswith(" ") or txt.endswith(" ") or "  " in txt or "\n" in txt)
+        else ""
+    )
+    return f'<c r="{col_letter}{row_num}"{s_attr} t="inlineStr"><is><t{preserve}>{txt}</t></is></c>'
+
+
+def _localizar_aba_no_zip(zf, nome_aba):
+    wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
+    ns_main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    ns_rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+    rid = None
+    for sheet in wb_root.findall(f".//{{{ns_main}}}sheet"):
+        if sheet.attrib.get("name", "").strip().lower() == nome_aba.strip().lower():
+            rid = sheet.attrib.get(f"{{{ns_rel}}}id")
+            break
+    if not rid:
+        return None
+
+    rels_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+    target = next((r.attrib.get("Target") for r in rels_root if r.attrib.get("Id") == rid), None)
+    if not target:
+        return None
+
+    target = target.replace("\\", "/")
+    if target.startswith("/"):
+        return target.lstrip("/")
+    if target.startswith("xl/"):
+        return target
+    return f"xl/{target.lstrip('./')}"
+
+
+def _atualizar_table_xml_se_necessario(zf_in, sheet_path, sheet_xml, num_rows_total):
+    atualizacoes = {}
+    if "<tableParts" not in sheet_xml:
+        return atualizacoes
+
+    rels_path = posixpath.join(
+        posixpath.dirname(sheet_path),
+        "_rels",
+        posixpath.basename(sheet_path) + ".rels",
+    )
+    if rels_path not in zf_in.namelist():
+        return atualizacoes
+
+    table_rids = re.findall(r'<tablePart\b[^>]*\br:id="([^"]+)"', sheet_xml)
+    if len(table_rids) != 1:
+        return atualizacoes
+
+    rels_root = ET.fromstring(zf_in.read(rels_path))
+    target = next((r.attrib.get("Target") for r in rels_root if r.attrib.get("Id") == table_rids[0]), None)
+    if not target:
+        return atualizacoes
+
+    t_path = posixpath.normpath(
+        posixpath.join(posixpath.dirname(sheet_path), target.replace("\\", "/"))
+    ).lstrip("/")
+    if t_path not in zf_in.namelist():
+        return atualizacoes
+
+    t_xml = zf_in.read(t_path).decode("utf-8-sig")
+    m_tbl = re.search(r'<table\b[^>]*\bref="A1:([A-Z]+)\d+"', t_xml)
+    if m_tbl:
+        col_end = m_tbl.group(1)
+        new_ref = f"A1:{col_end}{max(num_rows_total, 2)}"
+        t_xml_new = re.sub(
+            r'(<table\b[^>]*\bref=")A1:[A-Z]+\d+(")',
+            rf'\g<1>{new_ref}\g<2>',
+            t_xml,
+            count=1,
+        )
+        t_xml_new = re.sub(
+            r'(<autoFilter\b[^>]*\bref=")A1:[A-Z]+\d+(")',
+            rf'\g<1>{new_ref}\g<2>',
+            t_xml_new,
+            count=1,
+        )
+        ET.fromstring(t_xml_new.encode("utf-8"))
+        atualizacoes[t_path] = t_xml_new.encode("utf-8")
+    return atualizacoes
+
+
+def salvar_emails_no_xlsm_seguro(caminho_arquivo, nome_aba, lista_linhas):
+    """
+    Regrava cirurgicamente APENAS o XML da aba `emails` dentro do `.xlsm`.
+    Preserva byte-a-byte: vbaProject.bin (macros), connections.xml, customXml/DataMashup
+    (Power Query), sharedStrings.xml, estilos e todas as demais abas.
+    Retorna: (ok: bool, mensagem: str)
+    """
+    if not os.path.exists(caminho_arquivo):
+        return False, f"Arquivo '{caminho_arquivo}' não encontrado."
+
+    tmp_path = caminho_arquivo + ".tmp_emails"
+    try:
+        with zipfile.ZipFile(caminho_arquivo, "r") as zf_in:
+            sheet_path = _localizar_aba_no_zip(zf_in, nome_aba)
+            if not sheet_path or sheet_path not in zf_in.namelist():
+                return False, f"Aba '{nome_aba}' não encontrada em '{caminho_arquivo}'."
+
+            sheet_xml = zf_in.read(sheet_path).decode("utf-8-sig")
+            estilos = _extrair_mapa_styles_linhas(sheet_xml)
+            header_xml = _extrair_header_row_xml(sheet_xml)
+            extras_por_nome, max_col_idx = _extrair_colunas_extras_por_nome(
+                caminho_arquivo, nome_aba, sheet_xml
+            )
+
+            if not header_xml:
+                c_a1 = _cell_inline_str("A", 1, "Colaborador", estilos["header_a"])
+                c_b1 = _cell_inline_str("B", 1, "E-mail", estilos["header_b"])
+                header_xml = f'<row r="1">{c_a1}{c_b1}</row>'
+
+            rows_xml = [header_xml]
+            for idx, (nome, email) in enumerate(lista_linhas, start=2):
+                c_a = _cell_inline_str("A", idx, nome, estilos["data_a"])
+                c_b = _cell_inline_str("B", idx, email, estilos["data_b"])
+                extras_xml = ""
+                chave = str(nome).strip().upper()
+                if chave in extras_por_nome:
+                    for _, col_letters, c_xml in sorted(extras_por_nome[chave], key=lambda x: x[0]):
+                        # Atualiza a referência da linha na célula extra preservada
+                        c_xml_upd = re.sub(
+                            rf'\br="{col_letters}\d+"',
+                            f'r="{col_letters}{idx}"',
+                            c_xml,
+                            count=1,
+                        )
+                        extras_xml += c_xml_upd
+                rows_xml.append(f'<row r="{idx}">{c_a}{c_b}{extras_xml}</row>')
+
+            new_sheet_data = f"<sheetData>{''.join(rows_xml)}</sheetData>"
+            if re.search(r"<sheetData\b[^>/]*>.*?</sheetData>", sheet_xml, flags=re.DOTALL):
+                new_sheet_xml = re.sub(
+                    r"<sheetData\b[^>/]*>.*?</sheetData>",
+                    lambda _: new_sheet_data,
+                    sheet_xml,
+                    count=1,
+                    flags=re.DOTALL,
+                )
+            elif re.search(r"<sheetData\b[^>]*/>", sheet_xml):
+                new_sheet_xml = re.sub(
+                    r"<sheetData\b[^>]*/>",
+                    lambda _: new_sheet_data,
+                    sheet_xml,
+                    count=1,
+                )
+            else:
+                return False, f"Estrutura XML inesperada na aba '{nome_aba}'."
+
+            max_row = max(len(lista_linhas) + 1, 1)
+            new_dim = f"A1:{_col_idx_to_letter(max_col_idx)}{max_row}"
+            if re.search(r'<dimension\b[^>]*\bref="[^"]*"', new_sheet_xml):
+                new_sheet_xml = re.sub(
+                    r'(<dimension\b[^>]*\bref=")[^"]*(")',
+                    rf'\g<1>{new_dim}\g<2>',
+                    new_sheet_xml,
+                    count=1,
+                )
+
+            ET.fromstring(new_sheet_xml.encode("utf-8"))
+            table_updates = _atualizar_table_xml_se_necessario(
+                zf_in, sheet_path, new_sheet_xml, max_row
+            )
+
+            with zipfile.ZipFile(tmp_path, "w") as zf_out:
+                for info in zf_in.infolist():
+                    if info.filename == sheet_path:
+                        zf_out.writestr(info, new_sheet_xml.encode("utf-8"))
+                    elif info.filename in table_updates:
+                        zf_out.writestr(info, table_updates[info.filename])
+                    else:
+                        zf_out.writestr(info, zf_in.read(info.filename))
+
+        # Smoke test: garante que openpyxl/pandas leem o arquivo novo sem erros antes de substituir
+        pd.read_excel(tmp_path, sheet_name=nome_aba, engine="openpyxl")
+        os.replace(tmp_path, caminho_arquivo)
+        return True, f"Aba '{nome_aba}' salva em '{caminho_arquivo}' ({len(lista_linhas)} colaboradores)."
+    except PermissionError:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        return False, f"'{caminho_arquivo}' está aberto/bloqueado no Excel. Feche a planilha para gravar direto."
+    except Exception as exc:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        return False, f"Erro ao gravar em '{caminho_arquivo}': {exc}"
+
+
+def obter_config_github():
+    """
+    Lê configuração opcional de sincronização automática com o GitHub em st.secrets:
+      GITHUB_TOKEN  = "ghp_..." (ou fine-grained PAT com Contents: Read & Write)
+      GITHUB_REPO   = "seu-usuario/dashboard-contas"
+      GITHUB_BRANCH = "main" (opcional, padrão 'main')
+      GITHUB_PATH   = "Pasta1.xlsm" (opcional, padrão ARQUIVO)
+    """
+    try:
+        token = str(st.secrets.get("GITHUB_TOKEN", "")).strip()
+        repo = str(st.secrets.get("GITHUB_REPO", "")).strip()
+        branch = str(st.secrets.get("GITHUB_BRANCH", "main")).strip() or "main"
+        path = str(st.secrets.get("GITHUB_PATH", ARQUIVO)).strip() or ARQUIVO
+        if token and repo:
+            return {"token": token, "repo": repo, "branch": branch, "path": path}
+    except Exception:
+        pass
+    return None
+
+
+def sincronizar_xlsm_no_github(caminho_local, cfg_gh, qtd_alteracoes):
+    """
+    Envia o Pasta1.xlsm atualizado para o repositório GitHub via Contents API.
+    Assim, no próximo 'git pull --rebase' do seu .bat, o Excel local já recebe os e-mails!
+    """
+    url = f"https://api.github.com/repos/{cfg_gh['repo']}/contents/{cfg_gh['path']}"
+    headers = {
+        "Authorization": f"Bearer {cfg_gh['token']}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    try:
+        r_get = requests.get(url, headers=headers, params={"ref": cfg_gh["branch"]}, timeout=30)
+        if r_get.status_code == 401:
+            return False, "Token do GitHub inválido ou expirado (401)."
+        if r_get.status_code == 404:
+            return False, f"Arquivo '{cfg_gh['path']}' não encontrado em '{cfg_gh['repo']}' ({cfg_gh['branch']})."
+        r_get.raise_for_status()
+        sha_atual = r_get.json().get("sha")
+
+        with open(caminho_local, "rb") as f:
+            conteudo_b64 = base64.b64encode(f.read()).decode("ascii")
+
+        agora_str = datetime.now(TZ_BR).strftime("%d/%m/%Y %H:%M")
+        payload = {
+            "message": f"Atualizacao de emails pelo dashboard ({qtd_alteracoes} alteracoes - {agora_str})",
+            "content": conteudo_b64,
+            "branch": cfg_gh["branch"],
+        }
+        if sha_atual:
+            payload["sha"] = sha_atual
+
+        r_put = requests.put(url, headers=headers, json=payload, timeout=60)
+        if r_put.status_code == 409:
+            return False, "Conflito no GitHub (a planilha foi atualizada ao mesmo tempo). Recarregue e tente novamente."
+        r_put.raise_for_status()
+        return True, f"Sincronizado no GitHub ({cfg_gh['repo']}@{cfg_gh['branch']}) — seu .bat puxará automaticamente."
+    except Exception as exc:
+        return False, f"Falha ao sincronizar no GitHub: {exc}"
+
+
+# --- FRONTEND: MODAL ADICIONAR / EDITAR EMAILS ---
+def _mesclar_edicoes_modal():
+    """Retorna cópia do dicionário master já com as edições ainda presentes no data_editor ativo."""
+    master = {k: dict(v) for k, v in st.session_state.get("modal_emails_master", {}).items()}
+    gen = st.session_state.get("modal_emails_gen", 0)
+    editor_state = st.session_state.get(f"modal_emails_grid_{gen}")
+    view_keys = st.session_state.get("modal_emails_view_keys", [])
+    if isinstance(editor_state, dict) and view_keys:
+        for idx_raw, changes in editor_state.get("edited_rows", {}).items():
+            idx = int(idx_raw)
+            if 0 <= idx < len(view_keys) and "E-mail" in changes:
+                val = changes["E-mail"]
+                email_limpo = "" if val is None else str(val).strip().lower()
+                master[view_keys[idx]]["email"] = email_limpo
+    return master
+
+
+def _flush_modal_e_recarregar_view():
+    """Salva edições pendentes no master antes de mudar filtro/busca (evita perder digitação)."""
+    st.session_state["modal_emails_master"] = _mesclar_edicoes_modal()
+    st.session_state["modal_emails_gen"] = st.session_state.get("modal_emails_gen", 0) + 1
+
+
+def _adicionar_colab_manual_cb():
+    """Callback do botão Adicionar: inclui colaborador sem fechar o modal."""
+    novo_nome = str(st.session_state.get("modal_novo_colab_nome", "")).strip()
+    novo_email = str(st.session_state.get("modal_novo_colab_email", "")).strip().lower()
+    if not novo_nome:
+        st.session_state["modal_add_feedback"] = ("warning", "Informe o nome do colaborador.")
+        return
+    if novo_email and not email_valido(novo_email):
+        st.session_state["modal_add_feedback"] = ("error", "Formato de e-mail inválido.")
+        return
+    master_atualizado = _mesclar_edicoes_modal()
+    master_atualizado[novo_nome.upper()] = {"nome": novo_nome, "email": novo_email}
+    st.session_state["modal_emails_master"] = master_atualizado
+    st.session_state["modal_emails_gen"] = st.session_state.get("modal_emails_gen", 0) + 1
+    st.session_state["modal_novo_colab_nome"] = ""
+    st.session_state["modal_novo_colab_email"] = ""
+    st.session_state["modal_add_feedback"] = ("success", f"'{novo_nome}' adicionado à lista. Clique em Salvar no Excel para confirmar.")
+
+
+def inicializar_modal_emails(colabs_excel, mapa_display, mapa_todos):
+    """Monta estado inicial do modal unindo colaboradores do Excel + aba 'emails'."""
+    master = {}
+    # 1) Primeiro carrega quem já existe na aba 'emails' (nunca apaga ninguém)
+    for chave, nome_orig in mapa_display.items():
+        master[chave] = {
+            "nome": nome_orig,
+            "email": str(mapa_todos.get(chave, "")).strip(),
+        }
+    # 2) Acrescenta todos os colaboradores vindos da aba principal atualizada do Excel
+    for nome in colabs_excel:
+        chave = nome.strip().upper()
+        if not chave:
+            continue
+        if chave not in master:
+            master[chave] = {"nome": nome.strip(), "email": ""}
+        else:
+            master[chave]["nome"] = nome.strip()
+
+    st.session_state["modal_emails_master"] = master
+    st.session_state["modal_emails_original"] = {k: v["email"] for k, v in master.items()}
+    st.session_state["modal_emails_busca"] = ""
+    st.session_state["modal_emails_filtro"] = "Todos"
+    st.session_state["modal_emails_gen"] = st.session_state.get("modal_emails_gen", 0) + 1
+    st.session_state["modal_emails_view_gen"] = -1
+
+
+@st.dialog("Adicionar/Editar Emails", width="large")
+def abrir_modal_emails():
+    master_live = _mesclar_edicoes_modal()
+    original_map = st.session_state.get("modal_emails_original", {})
+
+    total = len(master_live)
+    com_email = sum(1 for v in master_live.values() if v["email"] and email_valido(v["email"]))
+    sem_email = sum(1 for v in master_live.values() if not v["email"])
+    invalidos_live = [v["nome"] for v in master_live.values() if v["email"] and not email_valido(v["email"])]
+    alteracoes = [
+        k for k, v in master_live.items()
+        if v["email"].strip().lower() != str(original_map.get(k, "")).strip().lower()
+    ]
+
+    # Resumo superior
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Colaboradores", total)
+    m2.metric("Com E-mail", com_email)
+    m3.metric("Sem E-mail", sem_email)
+
+    # Barra de busca + filtro rápido
+    f1, f2 = st.columns([3, 2])
+    with f1:
+        busca = st.text_input(
+            "Buscar colaborador ou e-mail",
+            key="modal_emails_busca",
+            placeholder="Digite parte do nome ou e-mail...",
+            on_change=_flush_modal_e_recarregar_view,
+        ).strip().upper()
+    with f2:
+        filtro_status = st.radio(
+            "Filtrar",
+            options=["Todos", "Sem e-mail", "Com e-mail"],
+            horizontal=True,
+            key="modal_emails_filtro",
+            on_change=_flush_modal_e_recarregar_view,
+        )
+
+    # Constrói DataFrame estável para o data_editor atual
+    gen = st.session_state.get("modal_emails_gen", 0)
+    if st.session_state.get("modal_emails_view_gen") != gen:
+        master_base = st.session_state.get("modal_emails_master", {})
+        chaves_ord = sorted(master_base.keys(), key=lambda k: master_base[k]["nome"].lower())
+        chaves_filtradas = []
+        for k in chaves_ord:
+            nome = master_base[k]["nome"]
+            em = master_base[k]["email"]
+            if busca and (busca not in nome.upper() and busca not in em.upper()):
+                continue
+            if filtro_status == "Sem e-mail" and em:
+                continue
+            if filtro_status == "Com e-mail" and not em:
+                continue
+            chaves_filtradas.append(k)
+
+        linhas_view = [
+            {
+                "Colaborador": master_base[k]["nome"],
+                "E-mail": master_base[k]["email"],
+                "Status": "Pendente" if not master_base[k]["email"] else (
+                    "OK" if email_valido(master_base[k]["email"]) else "Inválido"
+                ),
+            }
+            for k in chaves_filtradas
+        ]
+        st.session_state["modal_emails_view_keys"] = chaves_filtradas
+        st.session_state["modal_emails_view_df"] = pd.DataFrame(
+            linhas_view, columns=["Colaborador", "E-mail", "Status"]
+        )
+        st.session_state["modal_emails_view_gen"] = gen
+
+    df_view = st.session_state["modal_emails_view_df"]
+    if df_view.empty:
+        st.info("Nenhum colaborador encontrado com o filtro atual.")
+    else:
+        st.data_editor(
+            df_view,
+            key=f"modal_emails_grid_{gen}",
+            use_container_width=True,
+            hide_index=True,
+            height=360,
+            num_rows="fixed",
+            disabled=["Colaborador", "Status"],
+            column_config={
+                "Colaborador": st.column_config.TextColumn("Colaborador", width="medium"),
+                "E-mail": st.column_config.TextColumn(
+                    "E-mail",
+                    width="large",
+                    help="Clique duas vezes para preencher ou editar. Deixe vazio para limpar.",
+                ),
+                "Status": st.column_config.TextColumn("Status", width="small"),
+            },
+        )
+
+    # Opção discreta para pré-cadastrar alguém que ainda não apareceu nas contas de hoje
+    with st.expander("Adicionar colaborador manualmente (fora da lista atual)"):
+        nc1, nc2, nc3 = st.columns([2, 2, 1])
+        with nc1:
+            st.text_input("Nome do colaborador", key="modal_novo_colab_nome", placeholder="Ex.: MARIA SILVA")
+        with nc2:
+            st.text_input("E-mail", key="modal_novo_colab_email", placeholder="maria.silva@hmv.org.br")
+        with nc3:
+            st.write("")
+            st.write("")
+            st.button(
+                "Adicionar",
+                key="modal_btn_add_colab",
+                use_container_width=True,
+                on_click=_adicionar_colab_manual_cb,
+            )
+        if st.session_state.get("modal_add_feedback"):
+            tipo_fb, msg_fb = st.session_state.pop("modal_add_feedback")
+            if tipo_fb == "error":
+                st.error(msg_fb)
+            elif tipo_fb == "warning":
+                st.warning(msg_fb)
+            else:
+                st.success(msg_fb)
+
+    # Feedback de validação e alterações pendentes
+    if invalidos_live:
+        st.error(f"E-mail com formato inválido para: {', '.join(invalidos_live)}")
+    elif alteracoes:
+        st.info(f"**{len(alteracoes)}** alteração(ões) pronta(s) para salvar no Excel.")
+
+    cfg_gh = obter_config_github()
+    modo_txt = (
+        f"Sincronização ativa: Excel + GitHub (`{cfg_gh['repo']}`)"
+        if cfg_gh
+        else "Modo direto no arquivo `Pasta1.xlsm` (configure `GITHUB_TOKEN` e `GITHUB_REPO` em Secrets para sincronizar da nuvem com seu PC)."
+    )
+    st.caption(modo_txt)
+
+    # Barra de ações
+    b1, b2 = st.columns([3, 1])
+    with b1:
+        btn_salvar = st.button(
+            "Salvar no Excel",
+            type="primary",
+            use_container_width=True,
+            disabled=bool(invalidos_live) or len(alteracoes) == 0,
+            key="modal_btn_salvar_emails",
+        )
+    with b2:
+        if st.button("Fechar", use_container_width=True, key="modal_btn_fechar_emails"):
+            st.rerun()
+
+    if btn_salvar:
+        lista_final = [
+            (v["nome"], v["email"].strip().lower())
+            for _, v in sorted(master_live.items(), key=lambda item: item[1]["nome"].lower())
+        ]
+        ok_xlsm, msg_xlsm = salvar_emails_no_xlsm_seguro(ARQUIVO, ABA_EMAILS, lista_final)
+
+        if ok_xlsm:
+            if os.path.exists(ARQUIVO_EMAILS_OVERRIDE):
+                os.remove(ARQUIVO_EMAILS_OVERRIDE)
+            carregar_emails_excel.clear()
+
+            if cfg_gh:
+                with st.spinner("Sincronizando Pasta1.xlsm no GitHub..."):
+                    ok_gh, msg_gh = sincronizar_xlsm_no_github(ARQUIVO, cfg_gh, len(alteracoes))
+                if ok_gh:
+                    st.session_state["emails_ultimo_status"] = ("success", f"{msg_xlsm} {msg_gh}")
+                else:
+                    st.session_state["emails_ultimo_status"] = (
+                        "warning",
+                        f"{msg_xlsm} Porém houve erro no sync com GitHub: {msg_gh}",
+                    )
+            else:
+                st.session_state["emails_ultimo_status"] = ("success", msg_xlsm)
+            st.rerun()
+        else:
+            # Fallback automático para nunca perder o que o usuário digitou
+            salvar_emails_override(lista_final)
+            st.session_state["emails_ultimo_status"] = (
+                "warning",
+                f"{msg_xlsm} Salvo temporariamente em `{ARQUIVO_EMAILS_OVERRIDE}` (já ativo para envio agora).",
+            )
+            st.rerun()
 
 
 def carregar_log_envios():
@@ -638,7 +1328,7 @@ df_original["Data Envio Email"] = datas_envio_serie.values
 if agora_br.hour == 23:
     registrar_snapshot_historico(base, agora_br, forcar=False)
 
-mapa_emails = carregar_emails()
+mapa_emails, mapa_emails_display, mapa_emails_todos = carregar_cadastro_emails_completo()
 
 aba_dashboard, aba_contas, aba_historico = st.tabs([
     "Dashboard Geral",
@@ -813,11 +1503,38 @@ with aba_contas:
 
     com_email_sel = sum(1 for c in colabs_envio if c.upper() in mapa_emails)
     sem_email_sel = len(colabs_envio) - com_email_sel
-    st.caption(
-        f"Selecionados: **{len(colabs_envio)}** | "
-        f"Com e-mail cadastrado: **{com_email_sel}** | "
-        f"Sem e-mail: **{sem_email_sel}**"
-    )
+
+    col_status_em, col_btn_em = st.columns([3, 1.5])
+    with col_status_em:
+        st.caption(
+            f"Selecionados: **{len(colabs_envio)}** | "
+            f"Com e-mail cadastrado: **{com_email_sel}** | "
+            f"Sem e-mail: **{sem_email_sel}**"
+        )
+        if sem_email_sel > 0:
+            faltantes = [c for c in colabs_envio if c.upper() not in mapa_emails]
+            preview_falt = ", ".join(faltantes[:6]) + (" ..." if len(faltantes) > 6 else "")
+            st.caption(f"Sem e-mail cadastrado: {preview_falt}")
+    with col_btn_em:
+        if st.button(
+            "Adicionar/Editar Emails",
+            key="btn_abrir_modal_emails",
+            use_container_width=True,
+        ):
+            colabs_planilha = carregar_todos_colaboradores_excel()
+            if not colabs_planilha:
+                colabs_planilha = sorted(
+                    [c for c in base["colaborador"].dropna().unique().tolist() if str(c).strip()]
+                )
+            inicializar_modal_emails(colabs_planilha, mapa_emails_display, mapa_emails_todos)
+            abrir_modal_emails()
+
+    if st.session_state.get("emails_ultimo_status"):
+        tipo_status_em, msg_status_em = st.session_state.pop("emails_ultimo_status")
+        if tipo_status_em == "success":
+            st.success(msg_status_em)
+        else:
+            st.warning(msg_status_em)
 
     webhook_gmail = obter_webhook_gmail()
     if not webhook_gmail:
