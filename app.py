@@ -24,7 +24,7 @@ ARQUIVO_HISTORICO = "historico_contas.csv"
 ARQUIVO_LOG_EMAILS = "log_envios_email.csv"
 ARQUIVO_EMAILS_OVERRIDE = "emails_override.csv"
 # Cole aqui a URL do seu Web App do Google Apps Script (ou configure em st.secrets["GMAIL_WEBHOOK_URL"])
-GMAIL_WEBHOOK_URL = ""
+GMAIL_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycby4YwXJVj-1w8NLMIPioWs9Ppgva4oOzpml2sSRvKMg2NUXmUOIZxIwZVvEuP9nmR936A/exec"
 TZ_BR = ZoneInfo("America/Sao_Paulo")
 
 ASSUNTO_PADRAO = "Controle de Contas - {colaborador} ({data})"
